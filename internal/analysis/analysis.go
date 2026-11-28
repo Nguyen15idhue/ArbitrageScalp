@@ -268,7 +268,10 @@ func WriteOutputs(outDir string, s Summary, probes []journal.ProbeRecord) error 
 	}
 	w.Flush()
 	_ = f.Close()
-	return os.WriteFile(filepath.Join(outDir, "report.md"), []byte(Report(s)), 0o644)
+	if err := os.WriteFile(filepath.Join(outDir, "report.md"), []byte(Report(s)), 0o644); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(outDir, "report.html"), []byte(HTMLReport(s)), 0o644)
 }
 
 func Report(s Summary) string {
@@ -307,6 +310,50 @@ func pointMean(ps []Point, off int64) float64 {
 		}
 	}
 	return 0
+}
+
+func HTMLReport(s Summary) string {
+	var b strings.Builder
+	b.WriteString(`<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Phase B Report</title><style>
+:root{--bg:#0d1117;--p:#161b22;--l:#30363d;--t:#e6edf3;--d:#8b949e;--ok:#3fb950;--bad:#f85149}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:14px/1.5 "Segoe UI",system-ui,sans-serif}
+main{max-width:1000px;margin:0 auto;padding:24px}h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:24px 0 8px;color:#c9d1d9}
+small{color:var(--d)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:16px 0}
+.card{background:var(--p);border:1px solid var(--l);border-radius:8px;padding:10px}.k{color:var(--d);font-size:12px}.v{font-size:19px;font-weight:600}
+table{width:100%;border-collapse:collapse;background:var(--p);border:1px solid var(--l);border-radius:8px;overflow:hidden}
+th,td{padding:7px 9px;border-bottom:1px solid var(--l);text-align:right;font-variant-numeric:tabular-nums}th:first-child,td:first-child{text-align:left}th{color:var(--d);font-size:12px;font-weight:500}
+tr:last-child td{border-bottom:0}.ok{color:var(--ok)}.bad{color:var(--bad)}ul{color:var(--d)}
+</style></head><body><main>`)
+	b.WriteString(`<h1>BÁO CÁO PHASE B — TAOUSDT</h1><small>` + strings.Join(s.Runs, ", ") + `</small><div class="grid">`)
+	b.WriteString(fmt.Sprintf(`<div class="card"><div class="k">Probe</div><div class="v">%d</div></div>`, s.Count))
+	b.WriteString(fmt.Sprintf(`<div class="card"><div class="k">Fills</div><div class="v ok">%d</div></div>`, s.Filled))
+	b.WriteString(fmt.Sprintf(`<div class="card"><div class="k">Fill rate</div><div class="v">%.2f%%</div></div>`, s.FillRate))
+	b.WriteString(fmt.Sprintf(`<div class="card"><div class="k">Markout@10s</div><div class="v %s">%.2f bp</div></div>`,
+		cls(pointMean(s.Markouts, 10000)), pointMean(s.Markouts, 10000)))
+	b.WriteString(fmt.Sprintf(`<div class="card"><div class="k">Chi phí</div><div class="v">$%.4f</div><div class="k">$%.5f/probe</div></div>`,
+		s.TotalCostUSDT, s.CostPerProbeUSDT))
+	b.WriteString(`</div><h2>Markout theo mốc</h2><table><tr><th>Mốc</th><th>Mean (bp)</th><th>CI95 (bp)</th><th>n</th></tr>`)
+	for _, p := range s.Markouts {
+		b.WriteString(fmt.Sprintf(`<tr><td>%d ms</td><td class="%s">%.2f</td><td>%.2f</td><td>%d</td></tr>`,
+			p.OffsetMS, cls(p.MeanBP), p.MeanBP, p.CI95, p.N))
+	}
+	b.WriteString(`</table><h2>Filled vs unfilled</h2><table><tr><th>Nhóm</th><th>n</th><th>Mean (bp)</th></tr>`)
+	for _, g := range s.FilledVsUnfilled {
+		b.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%d</td><td>%.2f</td></tr>`, g.Name, g.N, g.MeanBP))
+	}
+	b.WriteString(`</table><h2>Theo phía / size</h2><table><tr><th>Nhóm</th><th>n</th><th>Mean (bp)</th><th>CI95</th></tr>`)
+	for _, g := range append(append([]Group{}, s.BySide...), s.BySize...) {
+		b.WriteString(fmt.Sprintf(`<tr><td>%s</td><td>%d</td><td>%.2f</td><td>%.2f</td></tr>`, g.Name, g.N, g.MeanBP, g.CI95))
+	}
+	b.WriteString(`</table><h2>Hạn chế</h2><ul><li>Phase B chạy BUY-only; chưa đo SELL-side.</li><li>Chưa lọc ±3 phút quanh funding.</li><li>Mốc +200 ms bị nhiễu do latency VN.</li></ul></main></body></html>`)
+	return b.String()
+}
+
+func cls(v float64) string {
+	if v >= 0 {
+		return "ok"
+	}
+	return "bad"
 }
 
 func SortedRuns(dirs []string) []string {

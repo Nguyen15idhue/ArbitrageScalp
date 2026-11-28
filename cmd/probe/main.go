@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
@@ -22,17 +23,19 @@ import (
 
 func main() {
 	var (
-		cfgPath  = flag.String("config", ".env", "đường dẫn file .env")
-		count    = flag.Int("count", 0, "số probe (0 = dùng PROBE_MAX_COUNT)")
-		mode     = flag.String("mode", "", "random | signal | size-ladder")
-		symbol   = flag.String("symbol", "", "ghi đè PROBE_SYMBOL")
-		side     = flag.String("side", "", "buy | sell | alternate")
-		size     = flag.String("size", "", "notional mỗi probe (USDT)")
-		interval = flag.Int("interval", 0, "ms giữa 2 probe")
-		timeout  = flag.Int("timeout", 0, "ms chờ khớp trước khi hủy")
-		dry      = flag.String("dry-run", "", "true/false; bỏ trống = dùng .env")
-		webAddr  = flag.String("web", "", "địa chỉ web monitor, ví dụ :8080; 'off' để tắt")
-		minutes  = flag.Int("minutes", 0, "giới hạn thời gian chạy (0 = không giới hạn)")
+		cfgPath     = flag.String("config", ".env", "đường dẫn file .env")
+		count       = flag.Int("count", 0, "số probe (0 = dùng PROBE_MAX_COUNT)")
+		mode        = flag.String("mode", "", "random | signal | size-ladder")
+		symbol      = flag.String("symbol", "", "ghi đè PROBE_SYMBOL")
+		side        = flag.String("side", "", "buy | sell | alternate")
+		size        = flag.String("size", "", "notional mỗi probe (USDT)")
+		interval    = flag.Int("interval", 0, "ms giữa 2 probe")
+		timeout     = flag.Int("timeout", 0, "ms chờ khớp trước khi hủy")
+		dry         = flag.String("dry-run", "", "true/false; bỏ trống = dùng .env")
+		fraction    = flag.String("fraction", "", "vị trí trong spread 0..0.95 (ghi đè .env)")
+		offsetTicks = flag.Int("offset", -1, "số tick offset (ghi đè .env)")
+		webAddr     = flag.String("web", "", "địa chỉ web monitor, ví dụ :8080; 'off' để tắt")
+		minutes     = flag.Int("minutes", 0, "giới hạn thời gian chạy (0 = không giới hạn)")
 	)
 	flag.Parse()
 
@@ -72,6 +75,16 @@ func main() {
 		}
 		cfg.DryRun = b
 	}
+	if *fraction != "" {
+		f, e := strconv.ParseFloat(*fraction, 64)
+		if e != nil {
+			fail("fraction: " + e.Error())
+		}
+		cfg.PriceFraction = f
+	}
+	if *offsetTicks >= 0 {
+		cfg.PriceOffsetTicks = *offsetTicks
+	}
 	if *webAddr == "off" {
 		cfg.WebAddr = ""
 	} else if *webAddr != "" {
@@ -101,6 +114,7 @@ func main() {
 	fmt.Printf("  mode     : %s\n", cfg.Mode)
 	fmt.Printf("  size     : %s USDT\n", cfg.SizeUSDT)
 	fmt.Printf("  interval : %d ms / timeout %d ms\n", cfg.IntervalMS, cfg.TimeoutMS)
+	fmt.Printf("  offset   : %d tick\n", cfg.PriceOffsetTicks)
 	fmt.Printf("  count    : %d\n", cfg.MaxCount)
 	fmt.Printf("  dry-run  : %v\n", cfg.DryRun)
 	fmt.Printf("  clock    : %+d ms\n", offset)
@@ -116,12 +130,20 @@ func main() {
 	engine := probe.New(cfg, mc, bc, book, run)
 
 	if cfg.WebAddr != "" {
-		srv, err := web.Start(ctx, cfg.WebAddr, engine.Stats())
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "CẢNH BÁO web monitor: %v\n", err)
-		} else {
+		started := false
+		for i := 0; i < 10; i++ {
+			addr := nextAddr(cfg.WebAddr, i)
+			srv, err := web.Start(ctx, addr, engine.Stats())
+			if err != nil {
+				continue
+			}
 			defer srv.Close()
-			fmt.Printf("  monitor  : http://localhost%s\n", cfg.WebAddr)
+			fmt.Printf("  monitor  : http://localhost%s\n", addr)
+			started = true
+			break
+		}
+		if !started {
+			fmt.Fprintln(os.Stderr, "CẢNH BÁO: không mở được web monitor (cổng bận?)")
 		}
 	}
 
@@ -144,4 +166,19 @@ func printStats(e *probe.Engine) {
 func fail(msg string) {
 	fmt.Fprintln(os.Stderr, "LỖI: "+msg)
 	os.Exit(2)
+}
+
+func nextAddr(addr string, offset int) string {
+	if offset == 0 {
+		return addr
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return addr
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port+offset))
 }

@@ -33,11 +33,13 @@ type Config struct {
 	MaxCount   int
 	SideMode   string
 
-	CloseWithMarket bool
-	MidOffsetsMS    []int64
-	SignalZEntry    float64
-	StaleMS         int
-	CloseSlippageBP int
+	CloseWithMarket  bool
+	MidOffsetsMS     []int64
+	SignalZEntry     float64
+	StaleMS          int
+	CloseSlippageBP  int
+	PriceOffsetTicks int
+	PriceFraction    float64
 
 	DryRun          bool
 	MaxNotionalUSDT decimal.Decimal
@@ -51,31 +53,33 @@ type Config struct {
 
 func defaults() *Config {
 	return &Config{
-		Env:             "dev",
-		MEXCBaseURL:     "https://api.mexc.com",
-		MEXCWSURL:       "wss://wbs-api.mexc.com/ws",
-		MEXCRecvWindow:  5000,
-		FundingHours:    4,
-		MinDepthUSDT:    decimal.NewFromInt(3000),
-		Mode:            "random",
-		SizeUSDT:        decimal.NewFromInt(40),
-		SizeLadder:      []decimal.Decimal{decimal.NewFromInt(30), decimal.NewFromInt(60), decimal.NewFromInt(90)},
-		IntervalMS:      2000,
-		TimeoutMS:       1500,
-		MaxCount:        200,
-		SideMode:        "alternate",
-		CloseWithMarket: true,
-		MidOffsetsMS:    []int64{200, 1000, 2000, 5000, 10000, 30000, 60000},
-		SignalZEntry:    3.0,
-		StaleMS:         2000,
-		CloseSlippageBP: 30,
-		DryRun:          true,
-		MaxNotionalUSDT: decimal.NewFromInt(100),
-		MaxOpenOrders:   1,
-		KillFile:        "./STOP",
-		DataDir:         "./data",
-		LogDir:          "./logs",
-		WebAddr:         ":8080",
+		Env:              "dev",
+		MEXCBaseURL:      "https://api.mexc.com",
+		MEXCWSURL:        "wss://wbs-api.mexc.com/ws",
+		MEXCRecvWindow:   5000,
+		FundingHours:     4,
+		MinDepthUSDT:     decimal.NewFromInt(3000),
+		Mode:             "random",
+		SizeUSDT:         decimal.NewFromInt(40),
+		SizeLadder:       []decimal.Decimal{decimal.NewFromInt(30), decimal.NewFromInt(60), decimal.NewFromInt(90)},
+		IntervalMS:       2000,
+		TimeoutMS:        1500,
+		MaxCount:         200,
+		SideMode:         "alternate",
+		CloseWithMarket:  true,
+		MidOffsetsMS:     []int64{200, 1000, 2000, 5000, 10000, 30000, 60000},
+		SignalZEntry:     3.0,
+		StaleMS:          2000,
+		CloseSlippageBP:  30,
+		PriceOffsetTicks: 0,
+		PriceFraction:    0,
+		DryRun:           true,
+		MaxNotionalUSDT:  decimal.NewFromInt(100),
+		MaxOpenOrders:    1,
+		KillFile:         "./STOP",
+		DataDir:          "./data",
+		LogDir:           "./logs",
+		WebAddr:          ":8080",
 	}
 }
 
@@ -214,6 +218,16 @@ func Load(path string) (*Config, error) {
 	if c.CloseSlippageBP, err = getInt("PROBE_CLOSE_SLIPPAGE_BP", c.CloseSlippageBP); err != nil {
 		return nil, err
 	}
+	if c.PriceOffsetTicks, err = getInt("PROBE_PRICE_OFFSET_TICKS", c.PriceOffsetTicks); err != nil {
+		return nil, err
+	}
+	if v := get("PROBE_PRICE_FRACTION"); v != "" {
+		f, e := strconv.ParseFloat(v, 64)
+		if e != nil {
+			return nil, fmt.Errorf("PROBE_PRICE_FRACTION: %w", e)
+		}
+		c.PriceFraction = f
+	}
 	if c.DryRun, err = getBool("SAFETY_DRY_RUN", c.DryRun); err != nil {
 		return nil, err
 	}
@@ -268,6 +282,12 @@ func (c *Config) Validate() error {
 	if c.SideMode != "alternate" && c.SideMode != "buy" && c.SideMode != "sell" {
 		return fmt.Errorf("PROBE_SIDE_MODE không hợp lệ: %s", c.SideMode)
 	}
+	if c.PriceOffsetTicks < 0 || c.PriceOffsetTicks > 5 {
+		return fmt.Errorf("PROBE_PRICE_OFFSET_TICKS phải trong 0..5")
+	}
+	if c.PriceFraction < 0 || c.PriceFraction > 0.95 {
+		return fmt.Errorf("PROBE_PRICE_FRACTION phải trong 0..0.95")
+	}
 	return nil
 }
 
@@ -287,6 +307,8 @@ func (c *Config) Hash() string {
 		c.SideMode, strconv.FormatBool(c.CloseWithMarket),
 		strings.Join(offsets, ","), strconv.FormatFloat(c.SignalZEntry, 'f', 4, 64),
 		strconv.Itoa(c.StaleMS), strconv.Itoa(c.FundingHours), c.MinDepthUSDT.String(),
+		strconv.Itoa(c.PriceOffsetTicks),
+		strconv.FormatFloat(c.PriceFraction, 'f', 4, 64),
 	}, "|")
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])[:12]
@@ -295,24 +317,26 @@ func (c *Config) Hash() string {
 // Redacted returns a map safe to write into meta.json.
 func (c *Config) Redacted() map[string]any {
 	return map[string]any{
-		"env":               c.Env,
-		"symbol":            c.Symbol,
-		"mode":              c.Mode,
-		"size_usdt":         c.SizeUSDT.String(),
-		"size_ladder":       fmt.Sprint(c.SizeLadder),
-		"interval_ms":       c.IntervalMS,
-		"timeout_ms":        c.TimeoutMS,
-		"max_count":         c.MaxCount,
-		"side_mode":         c.SideMode,
-		"close_with_market": c.CloseWithMarket,
-		"mid_offsets_ms":    c.MidOffsetsMS,
-		"signal_z_entry":    c.SignalZEntry,
-		"stale_ms":          c.StaleMS,
-		"funding_hours":     c.FundingHours,
-		"min_depth_usdt":    c.MinDepthUSDT.String(),
-		"dry_run":           c.DryRun,
-		"max_notional":      c.MaxNotionalUSDT.String(),
-		"max_open_orders":   c.MaxOpenOrders,
-		"config_hash":       c.Hash(),
+		"env":                c.Env,
+		"symbol":             c.Symbol,
+		"mode":               c.Mode,
+		"size_usdt":          c.SizeUSDT.String(),
+		"size_ladder":        fmt.Sprint(c.SizeLadder),
+		"interval_ms":        c.IntervalMS,
+		"timeout_ms":         c.TimeoutMS,
+		"max_count":          c.MaxCount,
+		"side_mode":          c.SideMode,
+		"close_with_market":  c.CloseWithMarket,
+		"mid_offsets_ms":     c.MidOffsetsMS,
+		"price_offset_ticks": c.PriceOffsetTicks,
+		"price_fraction":     c.PriceFraction,
+		"signal_z_entry":     c.SignalZEntry,
+		"stale_ms":           c.StaleMS,
+		"funding_hours":      c.FundingHours,
+		"min_depth_usdt":     c.MinDepthUSDT.String(),
+		"dry_run":            c.DryRun,
+		"max_notional":       c.MaxNotionalUSDT.String(),
+		"max_open_orders":    c.MaxOpenOrders,
+		"config_hash":        c.Hash(),
 	}
 }

@@ -32,6 +32,7 @@ type Engine struct {
 	filter Filters
 
 	baseAsset      string
+	startBase      decimal.Decimal
 	consecutiveErr int
 	lastBalanceMS  int64
 
@@ -162,7 +163,7 @@ func (e *Engine) Run(ctx context.Context) error {
 
 		side := e.sideFor(placed)
 		size := e.sizeFor(placed)
-		if err := e.checkBalance(ctx, size); err != nil {
+		if err := e.checkBalance(ctx, size, side); err != nil {
 			return err
 		}
 
@@ -233,13 +234,21 @@ func (e *Engine) preflight(ctx context.Context) error {
 	}
 	step, _ := decimal.NewFromString(si.BaseSizePrecision)
 	if step.LessThanOrEqual(decimal.Zero) {
-		step, _ = decimal.NewFromString("0.000001")
+		if si.BaseAssetPrecision > 0 && si.BaseAssetPrecision <= 8 {
+			step = decimal.New(1, -int32(si.BaseAssetPrecision))
+		} else {
+			step, _ = decimal.NewFromString("0.000001")
+		}
+	}
+	qtyDec := decimalsOf(step)
+	if si.BaseAssetPrecision > 0 && qtyDec > si.BaseAssetPrecision {
+		qtyDec = si.BaseAssetPrecision
 	}
 	maxQuote, _ := decimal.NewFromString(si.MaxQuoteAmount)
 	e.filter = Filters{
 		PriceDecimals: priceDec,
 		QtyStep:       step,
-		QtyDecimals:   decimalsOf(step),
+		QtyDecimals:   qtyDec,
 		MinNotional:   decimal.NewFromInt(5),
 		MaxQuote:      maxQuote,
 	}
@@ -249,10 +258,19 @@ func (e *Engine) preflight(ctx context.Context) error {
 		"price_decimals": e.filter.PriceDecimals, "qty_step": step.String(),
 		"min_notional": e.filter.MinNotional.String(), "dry_run": e.cfg.DryRun,
 	})
-	return e.checkBalance(ctx, e.cfg.SizeUSDT)
+	acc, err := e.mc.Account(ctx)
+	if err != nil {
+		return fmt.Errorf("account: %w", err)
+	}
+	e.startBase = acc.Free(e.baseAsset)
+	side := e.cfg.SideMode
+	if side == "alternate" {
+		side = "BUY"
+	}
+	return e.checkBalance(ctx, e.cfg.SizeUSDT, side)
 }
 
-func (e *Engine) checkBalance(ctx context.Context, size decimal.Decimal) error {
+func (e *Engine) checkBalance(ctx context.Context, size decimal.Decimal, side string) error {
 	now := time.Now().UnixMilli()
 	if now-e.lastBalanceMS < 10_000 {
 		return nil
@@ -261,8 +279,23 @@ func (e *Engine) checkBalance(ctx context.Context, size decimal.Decimal) error {
 	if err != nil {
 		return fmt.Errorf("account: %w", err)
 	}
-	free := acc.Free("USDT")
 	e.lastBalanceMS = now
+	if side == "SELL" {
+		free := acc.Free(e.baseAsset)
+		bt, err := e.mc.BookTicker(ctx, e.cfg.Symbol)
+		if err != nil {
+			return fmt.Errorf("book: %w", err)
+		}
+		mid := bt.BidPrice.Add(bt.AskPrice).Div(decimal.NewFromInt(2))
+		_ = e.run.AppendEvent("info", "balance_base", "Số dư base", map[string]any{
+			"asset": e.baseAsset, "free": free.String(), "value_usdt": free.Mul(mid).String(),
+		})
+		if free.Mul(mid).LessThan(size.Add(decimal.NewFromInt(1))) {
+			return fmt.Errorf("%s free %s (~%s USDT) < size %s", e.baseAsset, free, free.Mul(mid), size)
+		}
+		return nil
+	}
+	free := acc.Free("USDT")
 	_ = e.run.AppendEvent("info", "balance", "Số dư USDT", map[string]any{"free": free.String()})
 	if free.LessThan(size.Add(decimal.NewFromInt(1))) {
 		return fmt.Errorf("USDT free %s < size %s + đệm", free, size)
@@ -304,9 +337,38 @@ func (e *Engine) executeProbe(ctx context.Context, idx int, side string, size de
 	if side == "SELL" {
 		price = bt.Ask
 	}
+	if e.cfg.PriceFraction > 0 {
+		frac := decimal.NewFromFloat(e.cfg.PriceFraction)
+		tick := decimal.New(1, -int32(e.filter.PriceDecimals))
+		spread := bt.Ask.Sub(bt.Bid)
+		if side == "BUY" {
+			price = bt.Bid.Add(spread.Mul(frac))
+			if price.GreaterThanOrEqual(bt.Ask) {
+				price = bt.Ask.Sub(tick)
+			}
+		} else {
+			price = bt.Ask.Sub(spread.Mul(frac))
+			if price.LessThanOrEqual(bt.Bid) {
+				price = bt.Bid.Add(tick)
+			}
+		}
+	}
 	price = price.Truncate(int32(e.filter.PriceDecimals))
 	if price.LessThanOrEqual(decimal.Zero) {
 		return journal.ProbeRecord{}, false, fmt.Errorf("giá không hợp lệ")
+	}
+	if e.cfg.PriceOffsetTicks > 0 {
+		tick := decimal.New(1, -int32(e.filter.PriceDecimals))
+		off := tick.Mul(decimal.NewFromInt(int64(e.cfg.PriceOffsetTicks)))
+		if side == "BUY" {
+			if p := price.Add(off); p.LessThan(bt.Ask) {
+				price = p
+			}
+		} else {
+			if p := price.Sub(off); p.GreaterThan(bt.Bid) {
+				price = p
+			}
+		}
 	}
 	qty := size.Div(price)
 	qty = qty.Div(e.filter.QtyStep).Ceil().Mul(e.filter.QtyStep)
@@ -319,6 +381,15 @@ func (e *Engine) executeProbe(ctx context.Context, idx int, side string, size de
 	}
 	if e.filter.MaxQuote.GreaterThan(decimal.Zero) && notional.GreaterThan(e.filter.MaxQuote) {
 		return journal.ProbeRecord{}, false, fmt.Errorf("notional %s > maxQuote %s", notional, e.filter.MaxQuote)
+	}
+	if side == "SELL" {
+		free, err := e.freeBase(ctx)
+		if err != nil {
+			return journal.ProbeRecord{}, false, err
+		}
+		if free.LessThan(qty) {
+			return journal.ProbeRecord{}, true, fmt.Errorf("thiếu base: free %s < qty %s", free, qty)
+		}
 	}
 
 	midCopy := mid
@@ -405,13 +476,35 @@ func (e *Engine) executeProbe(ctx context.Context, idx int, side string, size de
 	if side == "SELL" {
 		closeSide = "BUY"
 	}
+	closeQty := rec.QtyFill
+	if free, err := e.freeBase(ctx); err == nil {
+		if free.LessThan(closeQty) {
+			closeQty = free
+		}
+	} else {
+		_ = e.run.AppendEvent("warn", "free_base_error", err.Error(), nil)
+	}
+	closeQty = floorToStep(closeQty, e.filter.QtyStep)
+	refPrice := bt.Bid
+	if closeSide == "BUY" {
+		refPrice = bt.Ask
+	}
+	if closeQty.LessThanOrEqual(decimal.Zero) || closeQty.Mul(refPrice).LessThan(e.filter.MinNotional) {
+		rec.Note = "close_skipped_dust"
+		_ = e.run.AppendEvent("warn", "close_dust", "Fill nhỏ hơn minNotional, giữ dust để cleanup", map[string]any{
+			"qty_fill": rec.QtyFill.String(), "close_qty": closeQty.String(),
+		})
+		e.activeOrderID = ""
+		return rec, false, nil
+	}
+
 	closeOrder, err := e.mc.PlaceOrder(ctx, mexc.OrderRequest{
 		Symbol: e.cfg.Symbol, Side: closeSide, Type: "MARKET",
-		Quantity:         formatDec(rec.QtyFill, e.filter.QtyDecimals),
+		Quantity:         formatDec(closeQty, e.filter.QtyDecimals),
 		NewClientOrderID: fmt.Sprintf("pc-%d-%06d", time.Now().UnixNano()/1e6, idx),
 	})
 	if err != nil {
-		if cerr := e.retryClose(ctx, rec.QtyFill, closeSide, idx); cerr != nil {
+		if cerr := e.retryClose(ctx, closeQty, closeSide, idx); cerr != nil {
 			return rec, true, fmt.Errorf("đóng market thất bại: %w", cerr)
 		}
 		closeOrder = nil
@@ -420,7 +513,7 @@ func (e *Engine) executeProbe(ctx context.Context, idx int, side string, size de
 		if !isFilled(closeOrder) {
 			co, err := e.waitFill(ctx, closeOrder.OrderID, 2*time.Second)
 			if err != nil || co == nil {
-				if cerr := e.retryClose(ctx, rec.QtyFill, closeSide, idx); cerr != nil {
+				if cerr := e.retryClose(ctx, closeQty, closeSide, idx); cerr != nil {
 					return rec, true, fmt.Errorf("đóng market không xác nhận: %w", cerr)
 				}
 			} else {
@@ -447,7 +540,7 @@ func (e *Engine) executeProbe(ctx context.Context, idx int, side string, size de
 	}
 	rec.FeePaid = e.sumFees(ctx, order.OrderID)
 	if midClose, _, ok := e.book.MidAt(rec.TClose); ok {
-		rec.SlippageCostUSDT = midClose.Sub(rec.PClose).Abs().Mul(rec.QtyFill)
+		rec.SlippageCostUSDT = midClose.Sub(rec.PClose).Abs().Mul(closeQty)
 	}
 	rec.CloseCostBP = e.closeCostBP(rec, closeSide)
 	e.activeOrderID = ""
@@ -487,6 +580,14 @@ func (e *Engine) cancelWithRetry(ctx context.Context, orderID string) (*mexc.Ord
 			return o, nil
 		}
 		lastErr = err
+		if ae, ok := err.(*mexc.APIError); ok && (ae.Code == -2011 || strings.Contains(strings.ToLower(ae.Msg), "cancel")) {
+			if od, gerr := e.mc.GetOrder(ctx, e.cfg.Symbol, orderID, ""); gerr == nil {
+				s := strings.ToUpper(od.Status)
+				if s == "CANCELED" || s == "EXPIRED" {
+					return od, nil
+				}
+			}
+		}
 		time.Sleep(200 * time.Millisecond)
 	}
 	return nil, lastErr
@@ -592,25 +693,69 @@ func (e *Engine) cleanup() {
 		return
 	}
 	free := acc.Free(e.baseAsset)
-	if free.LessThanOrEqual(decimal.Zero) {
-		return
-	}
-	qty := free.Div(e.filter.QtyStep).Floor().Mul(e.filter.QtyStep)
-	if qty.LessThanOrEqual(decimal.Zero) {
-		return
-	}
 	bt, err := e.mc.BookTicker(ctx, e.cfg.Symbol)
 	if err != nil {
 		_ = e.run.AppendEvent("error", "cleanup_no_book", err.Error(), map[string]any{"free": free.String()})
 		return
 	}
+	if free.LessThan(e.startBase) {
+		need := e.startBase.Sub(free)
+		if bt.AskPrice.Mul(need).GreaterThanOrEqual(e.filter.MinNotional) {
+			bo, berr := e.mc.PlaceOrder(ctx, mexc.OrderRequest{
+				Symbol: e.cfg.Symbol, Side: "BUY", Type: "MARKET",
+				Quantity:         formatDec(need, e.filter.QtyDecimals),
+				NewClientOrderID: fmt.Sprintf("cleanup-restore-%d", time.Now().UnixNano()/1e6),
+			})
+			if berr != nil {
+				_ = e.run.AppendEvent("error", "cleanup_restore_failed", berr.Error(), map[string]any{"need": need.String()})
+				return
+			}
+			_, _ = e.waitFill(ctx, bo.OrderID, 3*time.Second)
+			_ = e.run.AppendEvent("warn", "cleanup_restored", "Đã mua lại base về mức ban đầu", map[string]any{
+				"asset": e.baseAsset, "qty": need.String(),
+			})
+		}
+		return
+	}
+	excess := free.Sub(e.startBase)
+	if excess.LessThanOrEqual(decimal.Zero) {
+		return
+	}
+	qty := excess.Div(e.filter.QtyStep).Floor().Mul(e.filter.QtyStep)
+	if qty.LessThanOrEqual(decimal.Zero) {
+		return
+	}
 	if bt.BidPrice.Mul(qty).LessThan(e.filter.MinNotional) {
-		_ = e.run.AppendEvent("warn", "cleanup_dust", "Bỏ qua số dư base nhỏ hơn minNotional", map[string]any{"free": free.String()})
+		need := e.filter.MinNotional.Mul(decimal.NewFromFloat(1.15)).Sub(bt.BidPrice.Mul(qty))
+		if need.GreaterThan(decimal.Zero) {
+			buyQty := need.Div(bt.AskPrice).Div(e.filter.QtyStep).Ceil().Mul(e.filter.QtyStep)
+			bo, berr := e.mc.PlaceOrder(ctx, mexc.OrderRequest{
+				Symbol: e.cfg.Symbol, Side: "BUY", Type: "MARKET",
+				Quantity:         formatDec(buyQty, e.filter.QtyDecimals),
+				NewClientOrderID: fmt.Sprintf("cleanup-topup-%d", time.Now().UnixNano()/1e6),
+			})
+			if berr != nil {
+				_ = e.run.AppendEvent("warn", "cleanup_dust_topup_failed", berr.Error(), map[string]any{"free": free.String()})
+				return
+			}
+			_, _ = e.waitFill(ctx, bo.OrderID, 3*time.Second)
+			acc, err = e.mc.Account(ctx)
+			if err != nil {
+				return
+			}
+			free = acc.Free(e.baseAsset)
+			qty = free.Sub(e.startBase)
+			_ = e.run.AppendEvent("warn", "cleanup_dust_topup", "Đã mua thêm để đủ minNotional", map[string]any{
+				"free": free.String(), "buy_qty": buyQty.String(),
+			})
+		}
+	}
+	if qty.LessThanOrEqual(decimal.Zero) {
 		return
 	}
 	o, err := e.mc.PlaceOrder(ctx, mexc.OrderRequest{
 		Symbol: e.cfg.Symbol, Side: "SELL", Type: "MARKET",
-		Quantity:         formatDec(qty, e.filter.QtyDecimals),
+		Quantity:         qty.String(),
 		NewClientOrderID: fmt.Sprintf("cleanup-%d", time.Now().UnixNano()/1e6),
 	})
 	if err != nil {
@@ -641,6 +786,18 @@ func topNotional(t marketdata.Tick) float64 {
 		return a
 	}
 	return b
+}
+
+func (e *Engine) freeBase(ctx context.Context) (decimal.Decimal, error) {
+	acc, err := e.mc.Account(ctx)
+	if err != nil {
+		return decimal.Zero, err
+	}
+	return acc.Free(e.baseAsset), nil
+}
+
+func floorToStep(v, step decimal.Decimal) decimal.Decimal {
+	return v.Div(step).Floor().Mul(step)
 }
 
 func formatDec(d decimal.Decimal, places int) string {
