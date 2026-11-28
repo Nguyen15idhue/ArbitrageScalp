@@ -45,6 +45,8 @@ type ProbeRecord struct {
 	PerpAskT0 decimal.Decimal `json:"perp_ask_t0,omitempty"`
 	PerpMidT0 decimal.Decimal `json:"perp_mid_t0,omitempty"`
 	BasisT0BP float64         `json:"basis_t0_bp,omitempty"`
+	// DislocT0BP is the entry dislocation: basis minus the fitted median, in bp.
+	DislocT0BP float64 `json:"disloc_t0_bp,omitempty"`
 
 	TCancel int64 `json:"t_cancel,omitempty"`
 

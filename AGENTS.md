@@ -42,6 +42,7 @@ Chỉ tin các kết quả có bằng chứng. Các số dưới đây đã ki�
 | Đặt/hủy lệnh thật | OK, `CANCELED`, số dư không đổi | test $5 ngày 2026-11-28 |
 | WS bookTicker pb | ~10 msg/s, ack `code:0` | `wss://wbs-api.mexc.com/ws` |
 | Binance perp bookTicker gap | median 1–13 ms, p95 0,1–1,4 s, max 4,1 s (10 coin, 60 s) | đo 2026-11-28 — feed chỉ gửi khi giá đổi |
+| Basis 1m sigma (24h, 39 coin) | 0,8–31,4 bp; chỉ 9 coin từng chạm disloc 30 bp | replay gate 2 ngày, 2026-11-28 |
 | Lệch đồng hồ | +3…+13 ms | `/api/v3/time` |
 | REST latency từ VN | ~120–150 ms | đo thực tế |
 | MEXC REST từ IP VPS Tokyo | **403 toàn bộ endpoint** (Akamai) sau ~1h poll `bookTicker` 5 req/s | `curl /ping /time /klines /bookTicker` đều 403; máy local 200 |

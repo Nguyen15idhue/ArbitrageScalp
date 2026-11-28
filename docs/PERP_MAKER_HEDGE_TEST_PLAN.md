@@ -247,6 +247,74 @@ go run ./cmd/fitparams -days 30 -out data/signal_params.json
 
 Chỉ ghi `last_error` khi stale vượt `--quiet-report-ms` (mặc định 10 s); dưới ngưỡng đó runner lặng lẽ bỏ qua, không làm đỏ dashboard.
 
+### 7.2 Gate vào lệnh & chọn universe (2026-11-28)
+
+**Gate hiện tại (AND, tất cả phải đúng):**
+
+```
+2,0 ≤ z ≤ 6,0   VÀ   disloc_bp ≥ 30
+```
+
+Vì sao **30 bp** chứ không phải 20:
+
+```
+net ≈ h × disloc − friction        h ≈ 0,8 (tỷ lệ dislocation hồi được), friction ≈ 18 bp
+```
+
+| disloc | h×disloc | net | Kết luận |
+|---:|---:|---:|---|
+| 20 bp | 16 bp | −2 bp | hòa/lỗ — không dùng |
+| **30 bp** | 24 bp | **+6 bp** | **ngưỡng chọn** |
+| 40 bp | 32 bp | +14 bp | lãi rõ |
+| 60 bp | 48 bp | +30 bp | lãi tốt |
+
+Điểm hòa vốn thực tế ≈ 22–23 bp. Đặt 20 bp là quá sát; 30 bp mới có đệm.
+
+**Hệ quả toán học:** `disloc = z × sigma`, nên để chạm 30 bp:
+- tại z = 3 cần `sigma ≥ 10 bp`;
+- tại z = 2 cần `sigma ≥ 15 bp`;
+- coin có `sigma < 10 bp` chỉ chạm 30 bp ở z ≥ 6 — tức đúng vùng blowout bị chặn, coi như không bao giờ vào.
+
+Đây là lý do **universe phải chọn theo sigma**, không phải theo volume.
+
+**Chọn universe (`cmd/universe` → `cmd/fitparams`):**
+
+| Bước | Điều kiện |
+|---|---|
+| Giao 2 sàn | MEXC spot `status=1`, Binance perp `PERPETUAL/TRADING`, quote USDT, bỏ stablecoin |
+| Thanh khoản | MEXC spot ≥ $100k/24h, Binance perp ≥ $1M/24h |
+| Spread | spot ≤ 15 bp, perp ≤ 10 bp |
+| Top of book | ≥ $10 mỗi bên |
+| Kết quả | **39 coin** ứng viên (trong 465 coin giao nhau giữa 2 sàn) |
+
+**Chọn theo cơ hội, không theo volume:** `cmd/fitparams` tải 3 ngày nến 1m, **replay đúng gate** trên 2 ngày gần nhất với cửa sổ rolling 1440 phút, rồi đếm số phút thoả `2 ≤ z ≤ 6 AND disloc ≥ 30bp`. Coin nào không bao giờ thoả thì loại, dù thanh khoản tốt.
+
+**Kết quả replay (2026-11-28, 39 coin):**
+
+| Coin | sigma | disloc@z2 | disloc@z3 | phút thoả gate/ngày | max disloc |
+|---|---:|---:|---:|---:|---:|
+| AKEUSDT | 31,4 bp | 62,7 | 94,1 | **21,5** | 184,8 |
+| KASUSDT | 28,2 bp | 56,4 | 84,6 | **11,0** | 73,8 |
+| RENDERUSDT | 8,9 bp | 17,8 | 26,6 | 6,5 | 44,5 |
+| HYPEUSDT | 7,8 bp | 15,6 | 23,4 | 4,0 | 62,5 |
+| TAOUSDT | 12,3 bp | 24,6 | 37,0 | 3,0 | 38,3 |
+| WIFUSDT | 9,1 bp | 18,1 | 27,2 | 2,5 | 73,5 |
+| ATOMUSDT | 8,4 bp | 16,9 | 25,3 | 2,0 | 33,5 |
+| ADAUSDT | 18,1 bp | 36,2 | 54,4 | 0,5 | 32,9 |
+| ENAUSDT | 7,7 bp | 15,4 | 23,0 | 0,5 | 32,7 |
+
+**Chỉ 9/39 coin từng chạm gate**, tổng **~52 phút/ngày** (~0,9 giờ cơ hội/ngày). Đây là sự thật của ngưỡng 30 bp: nó rất chọn lọc.
+
+**Vì sao không thêm coin nữa:** 465 cặp tồn tại trên cả 2 sàn, nhưng phần lớn có sổ MEXC quá mỏng (spread 20–180 bp) — đưa vào sẽ tạo "dislocation" giả từ bid-ask bounce, làm hỏng phép đo. Trần thực tế là ~40 coin đủ sạch, và trong đó chỉ 9 coin đủ biên độ basis.
+
+**Vì sao tối đa 40 coin:** MEXC WS giới hạn 30 stream/connection → 4 connection; Binance combined stream 1 connection; mỗi coin 1 goroutine, không ring buffer, nên VPS 1 GB thoải mái.
+
+**Cửa sổ rolling 1440 (đúng thiết kế):** params mang theo 1.440 mẫu basis 1 phút gần nhất; runner giữ cửa sổ trượt, mỗi phút nối thêm basis live và bỏ mẫu cũ nhất, rồi tính lại median/sigma. Nhờ vậy z không bị "đóng băng" theo ngày fit, và một coin đổi chế độ basis sẽ tự cập nhật thay vì báo z=10 mãi.
+
+**Loại bỏ có chủ đích:** SEI, ORDI, APT, ARB, OP có volume MEXC spot chỉ **$33–61k/ngày** — sổ lệnh gần như chết. Chân hedge spot taker của Phase 2 sẽ mất 15–25 bp spread trên các coin này.
+
+**Vận hành:** `max-active = 6` (6 × $5 = $30 notional trên $99 balance, 1x), cooldown **60 giây** giữa 2 lần đặt lệnh cùng coin (để một episode 2–4 phút có 2–4 lần requote), mỗi coin tối đa 5 fill.
+
 ---
 
 ## 8. Phase 1 — Backtest
@@ -365,10 +433,13 @@ Quy tắc:
 
 - Phase 0: **đạt** (lock test, 2026-11-28).
 - Phase -1: **xong** — 1.282 episode/30 ngày/6 coin; perp-led 27,5%, spot-led 49,8%, mixed 22,8%; không coin nào median `ratio_perp` > 0,6.
-- Phase 0.5: **đang chạy** trên VPS Tokyo (1 process, 1 port 8080, 10 coin, size $5, max 3 vị thế, 1x, cooldown 15 phút).
+- Phase 0.5: **đang chạy** trên VPS Tokyo dưới systemd (`phase05-guard.service`), 1 process, 1 port 8080.
+  - Universe: 9 coin (AKE, KAS, RENDER, HYPE, TAO, WIF, ATOM, ADA, ENA) chọn bằng replay gate trên 2 ngày dữ liệu.
+  - Gate: `2,0 ≤ z ≤ 6,0` VÀ `disloc ≥ 30 bp`; cooldown 60 s; tối đa 6 vị thế; size $5; 1x.
+  - Cơ hội kỳ vọng: ~52 phút/ngày tổng cộng (~0,9 giờ), tức khoảng 5–10 episode/ngày.
   - Feed: WS-only (MEXC spot pb + Binance perp), không poll REST.
-  - Params z: `data/signal_params.json`, fit 30 ngày, sinh bởi `cmd/fitparams`.
-  - Kết quả: chưa có fill (z cao nhất ghi nhận ~1,6).
-  - Guard: `scripts/guard_phase05.py`, tự restart khi process/feed chết, tự đóng vị thế khi bất thường.
+  - Distribution: cửa sổ rolling 1440 phút, seed từ `data/signal_params.json`.
+  - Kết quả: chưa có fill.
+  - Guard: tự restart khi process/feed chết; tự đóng vị thế và tạo `STOP` khi bất thường; systemd giữ guard sống.
 - Phase 1/2/3: chưa chạy. Phase 2 **bị chặn** trên IP VPS này do MEXC REST 403.
 - Chưa có vị thế perp; không lệnh treo.

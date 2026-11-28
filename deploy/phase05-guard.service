@@ -1,0 +1,18 @@
+[Unit]
+Description=Phase 0.5 supervisor (perp maker markout probe)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/arbitragescale
+ExecStart=/usr/bin/python3 scripts/guard_phase05.py --duration 0 --interval 20
+Restart=on-failure
+RestartSec=10
+# Guard exits 0 when it deliberately stops the branch (STOP file written),
+# so a real stop does not get restarted by systemd.
+SuccessExitStatus=SIGTERM SIGINT
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -36,7 +36,7 @@ func TestLiveZ(t *testing.T) {
 		hasSpot: true, hasPerp: true,
 	}
 	m := NewLive(Params{Symbol: "X", Median: 0.002, Sigma: 0.001}, src, 2000, 5000)
-	z, s, p, err := m.Evaluate(1500)
+	z, _, s, p, err := m.Evaluate(1500)
 	if err != nil {
 		t.Fatalf("Evaluate lỗi: %v", err)
 	}
@@ -55,7 +55,7 @@ func TestLiveRejectsStale(t *testing.T) {
 		hasSpot: true, hasPerp: true,
 	}
 	m := NewLive(Params{Symbol: "X", Median: 0, Sigma: 0.001}, src, 2000, 5000)
-	if _, _, _, err := m.Evaluate(4000); err == nil {
+	if _, _, _, _, err := m.Evaluate(4000); err == nil {
 		t.Fatal("quote cũ 3s phải bị loại")
 	}
 }
@@ -69,7 +69,7 @@ func TestLiveQuietPerpAllowed(t *testing.T) {
 		hasSpot: true, hasPerp: true,
 	}
 	m := NewLive(Params{Symbol: "X", Median: 0.002, Sigma: 0.001}, src, 2000, 5000)
-	if _, _, _, err := m.Evaluate(3500); err != nil {
+	if _, _, _, _, err := m.Evaluate(3500); err != nil {
 		t.Fatalf("perp yên 2,5s vẫn phải dùng được: %v", err)
 	}
 }
@@ -81,7 +81,7 @@ func TestLiveStaleErrorCarriesAge(t *testing.T) {
 		hasSpot: true, hasPerp: true,
 	}
 	m := NewLive(Params{Symbol: "X", Median: 0, Sigma: 0.001}, src, 2000, 5000)
-	_, _, _, err := m.Evaluate(6100)
+	_, _, _, _, err := m.Evaluate(6100)
 	var stale *StaleError
 	if !errors.As(err, &stale) {
 		t.Fatalf("muốn *StaleError, được %T: %v", err, err)
@@ -93,7 +93,7 @@ func TestLiveStaleErrorCarriesAge(t *testing.T) {
 
 func TestLiveRejectsMissingFeed(t *testing.T) {
 	m := NewLive(Params{Symbol: "X", Median: 0, Sigma: 0.001}, fakeSource{}, 2000, 5000)
-	if _, _, _, err := m.Evaluate(1000); err == nil {
+	if _, _, _, _, err := m.Evaluate(1000); err == nil {
 		t.Fatal("thiếu quote phải trả lỗi")
 	}
 }
@@ -105,7 +105,7 @@ func TestLiveZeroSigma(t *testing.T) {
 		hasSpot: true, hasPerp: true,
 	}
 	m := NewLive(Params{Symbol: "X", Median: 0, Sigma: 0}, src, 2000, 5000)
-	if _, _, _, err := m.Evaluate(1000); err == nil {
+	if _, _, _, _, err := m.Evaluate(1000); err == nil {
 		t.Fatal("sigma 0 phải trả lỗi")
 	}
 }

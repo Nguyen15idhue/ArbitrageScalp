@@ -19,8 +19,9 @@ th{color:var(--d);font-size:12px;font-weight:500}tr:last-child td{border-bottom:
 <main>
 <div class="grid" id="cards"></div>
 <div class="feed" id="feed">đang kiểm tra feed…</div>
+<div class="feed" style="margin-top:8px"><span id="gate" class="d">Gate: …</span></div>
 <h2>Tín hiệu theo coin</h2>
-<table><thead><tr><th>Coin</th><th>z</th><th>Age</th><th>Spot mid</th><th>Perp mid</th><th>Basis (bp)</th><th>Disloc (bp)</th><th>Attempts</th><th>Fills</th><th>Markout@10s</th><th>Markout@60s</th><th>TTF</th><th>Trạng thái</th></tr></thead><tbody id="syms"><tr><td colspan="13" class="d" style="text-align:center">đang tải</td></tr></tbody></table>
+<table><thead><tr><th>Coin</th><th>z</th><th>Age</th><th>Spot mid</th><th>Perp mid</th><th>Basis (bp)</th><th>Disloc (bp)</th><th>In zone (s)</th><th>Attempts</th><th>Fills</th><th>Markout@10s</th><th>Markout@60s</th><th>TTF</th><th>Trạng thái</th></tr></thead><tbody id="syms"><tr><td colspan="14" class="d" style="text-align:center">đang tải</td></tr></tbody></table>
 <h2>Fills gần đây</h2>
 <table><thead><tr><th>Thời gian</th><th>Coin</th><th>z</th><th>Disloc (bp)</th><th>Giá khớp</th><th>Qty</th><th>TTF</th><th>Markout@10s</th><th>Markout@60s</th><th>Fee</th><th>Maker</th></tr></thead><tbody id="fills"><tr><td colspan="11" class="d" style="text-align:center">chưa có fill</td></tr></tbody></table>
 <div class="err" id="err"></div>
@@ -36,7 +37,7 @@ async function tick(){try{
 const d=await(await fetch('/api/summary',{cache:'no-store'})).json();const o=d.overview,f=d.feed||{};
 $('sub').textContent=o.symbols+' coin · uptime '+Math.floor(o.uptime_s/60)+'m';
 $('cards').innerHTML=[
- card('z≥3',o.z_ge3,o.z_ge3>0?'ok':''),
+ card('z trong khoảng',o.z_in_zone,o.z_in_zone>0?'ok':''),
  card('Attempts',o.attempts),
  card('Fills',o.fills),
  card('Fill rate',fmt(o.fill_rate,1)+'%'),
@@ -44,16 +45,19 @@ $('cards').innerHTML=[
  card('Markout TB@10s',fmt(o.avg_markout10),o.avg_markout10>=0?'ok':'bad'),
  card('Markout TB@60s',fmt(o.avg_markout60),o.avg_markout60>=0?'ok':'bad')
 ].join('');
+const g=o.gate||{};
+$('gate').textContent='Gate: '+fmt(g.min_z,1)+' ≤ z ≤ '+fmt(g.max_z,1)+' · disloc ≥ '+fmt(g.min_disloc_bp,0)+'bp · cooldown '+Math.round((g.cooldown_s||0)/60)+'m · tối đa '+g.max_active+' vị thế';
 const sAge=f.spot_last_age_ms,pAge=f.perp_last_age_ms;
 const bad1=x=>x<0||x>5000;
 $('feed').innerHTML='<span class="pill '+((!bad1(sAge))?'ok':'bad')+'">MEXC spot WS: '+(bad1(sAge)?'mất dữ liệu':'ok')+' · age '+age(sAge)+'</span>'+
  '<span class="pill '+((!bad1(pAge))?'ok':'bad')+'">Binance perp WS: '+(bad1(pAge)?'mất dữ liệu':'ok')+' · age '+age(pAge)+'</span>'+
  '<span class="d">updates spot='+(f.spot_updates||0)+' perp='+(f.perp_updates||0)+'</span>';
 $('syms').innerHTML=(d.symbols||[]).map(s=>{
- const zc=s.z>=3?'ok':(s.z>0?'w':'');
- const status=s.active?'<span class="b">ACTIVE</span>':(s.z>=3?'<span class="ok">ZONE</span>':'<span class="d">WAIT</span>');
- return '<tr><td>'+s.symbol+'</td><td class="'+zc+'">'+fmt(s.z)+'</td><td class="d">'+age(Date.now()-s.z_ms)+'</td><td>'+mcell(s.spot_mid,s.spot_age_ms)+'</td><td>'+mcell(s.perp_mid,s.perp_age_ms)+'</td><td>'+fmt(s.basis_bp)+'</td><td class="'+(s.disloc_bp>=0?'ok':'bad')+'">'+fmt(s.disloc_bp)+'</td><td>'+s.attempts+'</td><td>'+s.fills+'</td><td class="'+(s.markout10>=0?'ok':'bad')+'">'+fmt(s.markout10)+'</td><td class="'+(s.markout60>=0?'ok':'bad')+'">'+fmt(s.markout60)+'</td><td>'+ttf(s.ttf_ms)+'</td><td>'+status+'</td></tr>'
-}).join('')||'<tr><td colspan="13" class="d">—</td></tr>';
+ const inZ=s.z>=g.min_z&&s.z<=g.max_z;
+ const zc=inZ?'ok':(s.z>0?'w':'');
+ const status=s.active?'<span class="b">ACTIVE</span>':(inZ?(s.disloc_bp>=g.min_disloc_bp?'<span class="ok">ZONE</span>':'<span class="w">Z·LOWbp</span>'):'<span class="d">WAIT</span>');
+ return '<tr><td>'+s.symbol+'</td><td class="'+zc+'">'+fmt(s.z)+'</td><td class="d">'+age(Date.now()-s.z_ms)+'</td><td>'+mcell(s.spot_mid,s.spot_age_ms)+'</td><td>'+mcell(s.perp_mid,s.perp_age_ms)+'</td><td>'+fmt(s.basis_bp)+'</td><td class="'+(s.disloc_bp>=0?'ok':'bad')+'">'+fmt(s.disloc_bp)+'</td><td class="d">'+(s.in_zone||0)+'</td><td>'+s.attempts+'</td><td>'+s.fills+'</td><td class="'+(s.markout10>=0?'ok':'bad')+'">'+fmt(s.markout10)+'</td><td class="'+(s.markout60>=0?'ok':'bad')+'">'+fmt(s.markout60)+'</td><td>'+ttf(s.ttf_ms)+'</td><td>'+status+'</td></tr>'
+}).join('')||'<tr><td colspan="14" class="d">—</td></tr>';
 $('fills').innerHTML=(d.fills||[]).map(f=>'<tr><td>'+new Date(f.time).toLocaleTimeString('vi-VN')+'</td><td>'+f.symbol+'</td><td>'+fmt(f.z)+'</td><td>'+fmt(f.disloc_bp)+'</td><td>'+f.p_fill+'</td><td>'+f.qty+'</td><td>'+ttf(f.ttf_ms)+'</td><td class="'+(f.markout10>=0?'ok':'bad')+'">'+fmt(f.markout10)+'</td><td class="'+(f.markout60>=0?'ok':'bad')+'">'+fmt(f.markout60)+'</td><td>'+f.fee+'</td><td>'+(f.maker?'✓':'✗')+'</td></tr>').join('')||'<tr><td colspan="11" class="d" style="text-align:center">chưa có fill</td></tr>';
 $('err').textContent=(d.symbols||[]).filter(s=>s.last_error).map(s=>{const m=String(s.last_error);return s.symbol+': '+(m.startsWith(s.symbol+': ')?m.slice(s.symbol.length+2):m)}).join(' | ');
 }catch(e){$('err').textContent='Lỗi dashboard: '+e}

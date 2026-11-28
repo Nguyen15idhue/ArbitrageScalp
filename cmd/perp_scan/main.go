@@ -34,6 +34,7 @@ type symStat struct {
 	BasisBP    float64 `json:"basis_bp"`
 	DislocBP   float64 `json:"disloc_bp"`
 	Attempts   int     `json:"attempts"`
+	InZone     int     `json:"in_zone"`
 	Fills      int     `json:"fills"`
 	Markout10  float64 `json:"markout10"`
 	Markout60  float64 `json:"markout60"`
@@ -63,25 +64,40 @@ type stats struct {
 	syms  map[string]*symStat
 	fills []fillRow
 	hub   *live.Hub
+	gate  gateCfg
 }
 
-func newStats(symbols []string, hub *live.Hub) *stats {
-	s := &stats{start: time.Now(), syms: map[string]*symStat{}, hub: hub}
+// gateCfg is the entry condition. It is passed around instead of a long
+// argument list so the dashboard and the workers cannot drift apart.
+type gateCfg struct {
+	MinZ        float64
+	MaxZ        float64
+	MinDislocBP float64
+	Cooldown    time.Duration
+	PerSymbol   int
+	MaxActive   int
+	Size        decimal.Decimal
+	KillFile    string
+	QuietMS     int64
+}
+
+func newStats(symbols []string, hub *live.Hub, gate gateCfg) *stats {
+	s := &stats{start: time.Now(), syms: map[string]*symStat{}, hub: hub, gate: gate}
 	for _, x := range symbols {
 		s.syms[x] = &symStat{Symbol: x}
 	}
 	return s
 }
 
-func (s *stats) quote(sym string, z float64, spot, perp live.Quote, median float64) {
+func (s *stats) quote(sym string, z float64, spot, perp live.Quote, dislocBP float64) {
 	s.mu.Lock()
 	if v, ok := s.syms[sym]; ok {
 		v.Z = z
 		v.ZMS = time.Now().UnixMilli()
 		v.SpotMid, _ = spot.Mid().Float64()
 		v.PerpMid, _ = perp.Mid().Float64()
-		v.BasisBP = basisBP(spot, perp)
-		v.DislocBP = v.BasisBP - median*10000
+		v.BasisBP = signal.BasisBP(spot, perp)
+		v.DislocBP = dislocBP
 		v.LastError = ""
 	}
 	s.mu.Unlock()
@@ -91,6 +107,14 @@ func (s *stats) attempt(sym string) {
 	s.mu.Lock()
 	if v := s.syms[sym]; v != nil {
 		v.Attempts++
+	}
+	s.mu.Unlock()
+}
+
+func (s *stats) inZone(sym string) {
+	s.mu.Lock()
+	if v := s.syms[sym]; v != nil {
+		v.InZone++
 	}
 	s.mu.Unlock()
 }
@@ -133,7 +157,7 @@ func (s *stats) snapshot() map[string]any {
 	defer s.mu.RUnlock()
 	syms := make([]symStat, 0, len(s.syms))
 	nowMS := time.Now().UnixMilli()
-	var attempts, fills, active, zge int
+	var attempts, fills, active, inZone int
 	var sum10, sum60 float64
 	for _, v := range s.syms {
 		if q, ok := s.hub.Spot(v.Symbol); ok {
@@ -152,8 +176,8 @@ func (s *stats) snapshot() map[string]any {
 		if v.Active {
 			active++
 		}
-		if v.Z >= 3 {
-			zge++
+		if v.Z >= s.gate.MinZ && v.Z <= s.gate.MaxZ {
+			inZone++
 		}
 	}
 	for _, f := range s.fills {
@@ -178,9 +202,13 @@ func (s *stats) snapshot() map[string]any {
 	}
 	return map[string]any{
 		"overview": map[string]any{
-			"symbols": len(s.syms), "z_ge3": zge, "attempts": attempts, "fills": fills,
+			"symbols": len(s.syms), "z_in_zone": inZone, "attempts": attempts, "fills": fills,
 			"fill_rate": fillRate, "active": active, "avg_markout10": avg10, "avg_markout60": avg60,
 			"uptime_s": int(time.Since(s.start).Seconds()),
+			"gate": map[string]any{
+				"min_z": s.gate.MinZ, "max_z": s.gate.MaxZ, "min_disloc_bp": s.gate.MinDislocBP,
+				"cooldown_s": int(s.gate.Cooldown.Seconds()), "max_active": s.gate.MaxActive,
+			},
 		},
 		"feed":    s.hub.Health(time.Now().UnixMilli()),
 		"symbols": syms,
@@ -189,33 +217,37 @@ func (s *stats) snapshot() map[string]any {
 }
 
 func main() {
-	symbolsFlag := flag.String("symbols", "ENAUSDT,HYPEUSDT,SEIUSDT,ORDIUSDT,PUMPUSDT,ADAUSDT,SUIUSDT,APTUSDT,ARBUSDT,OPUSDT", "danh sách coin")
+	symbolsFlag := flag.String("symbols", "", "danh sách coin; để trống thì lấy toàn bộ coin trong file params")
 	sizeFlag := flag.String("size", "5", "notional mỗi lệnh")
 	perSym := flag.Int("per-symbol", 5, "số fill tối đa mỗi coin")
 	minutes := flag.Int("minutes", 480, "thời gian chạy")
 	listen := flag.String("listen", ":8080", "web duy nhất")
-	maxActive := flag.Int("max-active", 3, "số vị thế đồng thời tối đa")
+	maxActive := flag.Int("max-active", 6, "số vị thế đồng thời tối đa")
 	paramsPath := flag.String("params", "data/signal_params.json", "file median/sigma (sinh bởi cmd/fitparams)")
+	minZ := flag.Float64("min-z", 2.0, "z tối thiểu để vào lệnh")
+	maxZ := flag.Float64("max-z", 6.0, "z tối đa (chặn basis blowout)")
+	minDisloc := flag.Float64("min-disloc-bp", 30.0, "dislocation tối thiểu (bp) để bù phí (~18bp) và có đệm")
+	cooldown := flag.Duration("cooldown", 5*time.Minute, "thời gian chờ tối thiểu giữa 2 fill cùng coin")
 	maxSpotAge := flag.Int64("max-spot-age-ms", 2000, "tuổi tối đa của quote spot MEXC trước khi bỏ qua")
 	maxPerpAge := flag.Int64("max-perp-age-ms", 5000, "tuổi tối đa của quote perp Binance trước khi bỏ qua")
 	quietMS := flag.Int64("quiet-report-ms", 10000, "chỉ báo lỗi stale khi vượt ngưỡng này (im lặng với coin yên ắng)")
 	flag.Parse()
 
-	var symbols []string
-	for _, s := range strings.Split(*symbolsFlag, ",") {
-		s = strings.ToUpper(strings.TrimSpace(s))
-		if s != "" {
-			symbols = append(symbols, s)
-		}
-	}
 	cfg, err := config.Load(".env")
 	if err != nil {
 		fail("config: " + err.Error())
 	}
 	cfg.Mode = "perp-scan"
+	if fileExists(cfg.KillFile) {
+		fmt.Printf("STOP tồn tại (%s) — không chạy. Xoá file để chạy lại.\n", cfg.KillFile)
+		return
+	}
 	sz, _ := decimal.NewFromString(*sizeFlag)
 	if sz.LessThan(decimal.NewFromInt(5)) {
 		fail("size >= 5")
+	}
+	if *maxZ <= *minZ {
+		fail("max-z phải lớn hơn min-z")
 	}
 
 	pf, err := signal.LoadParams(*paramsPath)
@@ -225,6 +257,26 @@ func main() {
 	ageH := pf.AgeMS(time.Now().UnixMilli()) / 3600000
 	if ageH > 48 {
 		fmt.Printf("CẢNH BÁO: params đã %d giờ tuổi, nên fit lại.\n", ageH)
+	}
+
+	symbols := parseSymbols(*symbolsFlag)
+	if len(symbols) == 0 {
+		symbols = sortedSymbols(pf.Symbols)
+	}
+	if len(symbols) == 0 {
+		fail("không có coin nào để chạy")
+	}
+	var selected []string
+	for _, s := range symbols {
+		if _, ok := pf.Symbols[s]; !ok {
+			fmt.Printf("BỎ QUA %s: không có trong params\n", s)
+			continue
+		}
+		selected = append(selected, s)
+	}
+	symbols = selected
+	if len(symbols) == 0 {
+		fail("không coin nào khớp params")
 	}
 
 	btc := binance.NewTradeClient(cfg.BinanceBaseURL, cfg.BinanceAPIKey, cfg.BinanceSecret, cfg.BinanceRecvWindow)
@@ -265,26 +317,49 @@ func main() {
 		fail("journal: " + err.Error())
 	}
 	defer run.Close()
-	st := newStats(symbols, hub)
+
+	gate := gateCfg{
+		MinZ: *minZ, MaxZ: *maxZ, MinDislocBP: *minDisloc,
+		Cooldown: *cooldown, PerSymbol: *perSym, MaxActive: *maxActive,
+		Size: sz, KillFile: cfg.KillFile, QuietMS: *quietMS,
+	}
+	st := newStats(symbols, hub, gate)
 	sem := make(chan struct{}, *maxActive)
 
 	go serveDashboard(ctx, *listen, st)
 
 	fmt.Printf("Perp scan | coins=%d | size=%s | maxActive=%d | perSymbol=%d | clock=%+dms | params=%dh\n",
 		len(symbols), sz, *maxActive, *perSym, off, ageH)
+	fmt.Printf("Gate | %.1f <= z <= %.1f | disloc >= %.0fbp | cooldown %s\n", *minZ, *maxZ, *minDisloc, *cooldown)
 
 	waitFeed(ctx, symbols, hub, 90*time.Second)
 
 	for _, sym := range symbols {
-		p, ok := pf.Symbols[sym]
-		if !ok {
-			st.error(sym, "không có params")
-			continue
-		}
-		go worker(ctx, btc, run, st, sem, info[sym], signal.NewLive(p, hub, *maxSpotAge, *maxPerpAge), sym, sz, *perSym, cfg.KillFile, *quietMS)
+		p := pf.Symbols[sym]
+		go worker(ctx, btc, run, st, sem, info[sym], signal.NewLive(p, hub, *maxSpotAge, *maxPerpAge), sym, gate)
 	}
 	<-ctx.Done()
 	fmt.Println("Kết thúc.")
+}
+
+func parseSymbols(list string) []string {
+	var out []string
+	for _, s := range strings.Split(list, ",") {
+		s = strings.ToUpper(strings.TrimSpace(s))
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func sortedSymbols(m map[string]signal.Params) []string {
+	out := make([]string, 0, len(m))
+	for s := range m {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func serveDashboard(ctx context.Context, listen string, st *stats) {
@@ -310,10 +385,15 @@ func serveDashboard(ctx context.Context, listen string, st *stats) {
 	}
 }
 
-// waitFeed blocks until every symbol has both quotes, so no order is placed on
-// a half-initialised book.
+// waitFeed waits until almost every symbol has both quotes, so no order is
+// placed on a half-initialised book. A few dead symbols must not hold the whole
+// probe hostage, so a small shortfall is tolerated.
 func waitFeed(ctx context.Context, symbols []string, hub *live.Hub, timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
+	tolerance := len(symbols) / 20 // 5%
+	if tolerance < 1 {
+		tolerance = 1
+	}
 	missing := len(symbols)
 	for time.Now().Before(deadline) {
 		missing = 0
@@ -326,8 +406,8 @@ func waitFeed(ctx context.Context, symbols []string, hub *live.Hub, timeout time
 				missing++
 			}
 		}
-		if missing == 0 {
-			fmt.Println("Feed WS sẵn sàng cho tất cả coin.")
+		if missing <= tolerance {
+			fmt.Printf("Feed WS sẵn sàng: %d/%d coin có đủ 2 chân.\n", len(symbols)-missing, len(symbols))
 			return
 		}
 		select {
@@ -336,11 +416,25 @@ func waitFeed(ctx context.Context, symbols []string, hub *live.Hub, timeout time
 		case <-time.After(time.Second):
 		}
 	}
-	fmt.Printf("CẢNH BÁO: còn %d coin thiếu quote sau %s; vẫn chạy nhưng coin đó sẽ bị bỏ qua.\n", missing, timeout)
+	var dead []string
+	for _, s := range symbols {
+		if _, ok := hub.Spot(s); !ok {
+			dead = append(dead, s)
+			continue
+		}
+		if _, ok := hub.Perp(s); !ok {
+			dead = append(dead, s)
+		}
+	}
+	if len(dead) > 8 {
+		dead = append(dead[:8], "…")
+	}
+	fmt.Printf("CẢNH BÁO: %d/%d coin thiếu quote sau %s (%v); vẫn chạy, coin đó tự bị bỏ qua.\n",
+		missing, len(symbols), timeout, dead)
 }
 
 func worker(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st *stats, sem chan struct{},
-	si *binance.SymbolInfo, sig *signal.Live, sym string, size decimal.Decimal, maxFills int, killFile string, quietMS int64) {
+	si *binance.SymbolInfo, sig *signal.Live, sym string, g gateCfg) {
 
 	if si == nil {
 		st.error(sym, "không có exchangeInfo")
@@ -363,20 +457,19 @@ func worker(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st 
 	_ = btc.SetLeverage(ctx, sym, 1)
 
 	fills := 0
-	var lastFillMS int64
-	cooldown := 15 * time.Minute
-	for ctx.Err() == nil && fills < maxFills {
-		if fileExists(killFile) {
+	var lastAttemptMS int64
+	for ctx.Err() == nil && fills < g.PerSymbol {
+		if fileExists(g.KillFile) {
 			st.error(sym, "file STOP tồn tại — dừng")
 			return
 		}
 		now := time.Now()
-		z, spot, perp, err := sig.Evaluate(now.UnixMilli())
+		z, disloc, spot, perp, err := sig.Evaluate(now.UnixMilli())
 		if err != nil {
 			// A thin perp book can legitimately go quiet for a few seconds; that
 			// is not an error worth showing. Only a long silence is.
 			var stale *signal.StaleError
-			if errors.As(err, &stale) && stale.AgeMS < quietMS {
+			if errors.As(err, &stale) && stale.AgeMS < g.QuietMS {
 				sleep(ctx, time.Second)
 				continue
 			}
@@ -384,8 +477,13 @@ func worker(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st 
 			sleep(ctx, time.Second)
 			continue
 		}
-		st.quote(sym, z, spot, perp, sig.Median())
-		if z < 3 || now.UnixMilli()-lastFillMS < cooldown.Milliseconds() {
+		st.quote(sym, z, spot, perp, disloc)
+		if z < g.MinZ || z > g.MaxZ {
+			sleep(ctx, time.Second)
+			continue
+		}
+		st.inZone(sym)
+		if disloc < g.MinDislocBP || now.UnixMilli()-lastAttemptMS < g.Cooldown.Milliseconds() {
 			sleep(ctx, time.Second)
 			continue
 		}
@@ -394,20 +492,21 @@ func worker(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st 
 		case <-ctx.Done():
 			return
 		}
-		if !tryProbe(ctx, btc, run, st, si, sig, sym, size, step, tick, minNotional, z) {
+		lastAttemptMS = time.Now().UnixMilli()
+		if !tryProbe(ctx, btc, run, st, si, sig, sym, g.Size, step, tick, minNotional, z, disloc) {
 			<-sem
 			sleep(ctx, 2*time.Second)
 			continue
 		}
 		fills++
-		lastFillMS = time.Now().UnixMilli()
 		<-sem
 		sleep(ctx, time.Second)
 	}
 }
 
 func tryProbe(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st *stats,
-	si *binance.SymbolInfo, sig *signal.Live, sym string, size, step, tick, minNotional decimal.Decimal, z float64) bool {
+	si *binance.SymbolInfo, sig *signal.Live, sym string, size, step, tick, minNotional decimal.Decimal,
+	z, disloc float64) bool {
 
 	nowMS := time.Now().UnixMilli()
 	spot, perp, err := sig.Snapshot(nowMS)
@@ -467,13 +566,13 @@ func tryProbe(ctx context.Context, btc *binance.TradeClient, run *journal.Run, s
 	sleep(ctx, 10*time.Second)
 	if sp, pp, err := sig.Snapshot(time.Now().UnixMilli()); err == nil {
 		mid10 = pp.Mid()
-		v := basisBP(sp, pp)
+		v := signal.BasisBP(sp, pp)
 		basis10 = &v
 	}
 	sleep(ctx, 50*time.Second)
 	if sp, pp, err := sig.Snapshot(time.Now().UnixMilli()); err == nil {
 		mid60 = pp.Mid()
-		v := basisBP(sp, pp)
+		v := signal.BasisBP(sp, pp)
 		basis60 = &v
 	}
 	tClose := time.Now().UnixMilli()
@@ -503,13 +602,13 @@ func tryProbe(ctx context.Context, btc *binance.TradeClient, run *journal.Run, s
 		}
 	}
 	t0mid := perp.Mid()
-	b0 := basisBP(spot, perp)
+	b0 := signal.BasisBP(spot, perp)
 	rec := journal.ProbeRecord{
 		ProbeID: fmt.Sprintf("%s-%06d", run.ID, st.fillsCount()), Coin: sym, Venue: "Binance",
 		Side: "SELL", Mode: "perp-scan", TSignal: tPlace, Z: z,
 		TPlace: tPlace, PLimit: price, Size: size,
 		TFill: tFill, PFill: pf, QtyFill: fill.Executed(), MidT0: &t0mid,
-		PerpBidT0: perp.Bid, PerpAskT0: perp.Ask, PerpMidT0: t0mid, BasisT0BP: b0,
+		PerpBidT0: perp.Bid, PerpAskT0: perp.Ask, PerpMidT0: t0mid, BasisT0BP: b0, DislocT0BP: disloc,
 		MidT10s: &mid10, MidT60s: &mid60,
 		PerpMidT10s: &mid10, BasisT10sBP: basis10,
 		PerpMidT60s: &mid60, BasisT60sBP: basis60,
@@ -517,7 +616,7 @@ func tryProbe(ctx context.Context, btc *binance.TradeClient, run *journal.Run, s
 		BookAtPlace: journal.BookSnapshot{Bid: spot.Bid, Ask: perp.Ask, Mid: t0mid},
 	}
 	_ = run.AppendProbe(rec)
-	st.fill(sym, fillRow{Time: tFill, Symbol: sym, Z: z, DislocBP: b0, PFill: pf.String(),
+	st.fill(sym, fillRow{Time: tFill, Symbol: sym, Z: z, DislocBP: disloc, PFill: pf.String(),
 		Qty: fill.ExecutedQty, TTFms: tFill - tPlace, Markout10: mo10, Markout60: mo60,
 		Fee: fee.String(), Maker: maker})
 	return true
