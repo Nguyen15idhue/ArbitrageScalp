@@ -16,7 +16,7 @@ const maxStreamsPerConn = 50
 
 // RunPerpWSMulti keeps a Binance USDⓈ-M combined bookTicker stream for many
 // symbols on one connection per chunk, until ctx ends.
-func RunPerpWSMulti(ctx context.Context, baseURL string, symbols []string, onBook func(symbol string, t PerpTick), onEvent func(level, event, msg string, fields map[string]any)) error {
+func RunPerpWSMulti(ctx context.Context, baseURL string, symbols []string, onBook func(symbol string, t PerpTick), onTrade func(symbol string, tsMS int64), onEvent func(level, event, msg string, fields map[string]any)) error {
 	if onEvent == nil {
 		onEvent = func(level, event, msg string, fields map[string]any) {}
 	}
@@ -42,7 +42,7 @@ func RunPerpWSMulti(ctx context.Context, baseURL string, symbols []string, onBoo
 				if ctx.Err() != nil {
 					return
 				}
-				err := runPerpMultiOnce(ctx, url, onBook, onEvent)
+				err := runPerpMultiOnce(ctx, url, onBook, onTrade, onEvent)
 				if ctx.Err() != nil {
 					return
 				}
@@ -67,12 +67,12 @@ func RunPerpWSMulti(ctx context.Context, baseURL string, symbols []string, onBoo
 func combinedURL(baseURL string, symbols []string) string {
 	var streams []string
 	for _, s := range symbols {
-		streams = append(streams, strings.ToLower(s)+"@bookTicker")
+		streams = append(streams, strings.ToLower(s)+"@bookTicker", strings.ToLower(s)+"@aggTrade")
 	}
 	return strings.TrimRight(baseURL, "/") + "/stream?streams=" + strings.Join(streams, "/")
 }
 
-func runPerpMultiOnce(ctx context.Context, url string, onBook func(string, PerpTick), onEvent func(string, string, string, map[string]any)) error {
+func runPerpMultiOnce(ctx context.Context, url string, onBook func(string, PerpTick), onTrade func(string, int64), onEvent func(string, string, string, map[string]any)) error {
 	d := websocket.Dialer{HandshakeTimeout: 10 * time.Second, Proxy: http.ProxyFromEnvironment}
 	conn, _, err := d.DialContext(ctx, url, nil)
 	if err != nil {
@@ -143,6 +143,12 @@ func runPerpMultiOnce(ctx context.Context, url string, onBook func(string, PerpT
 		if sym == "" {
 			name, _, _ := strings.Cut(env.Stream, "@")
 			sym = strings.ToUpper(name)
+		}
+		if strings.HasSuffix(env.Stream, "@aggTrade") {
+			if onTrade != nil && sym != "" {
+				onTrade(sym, env.Data.EventTime)
+			}
+			continue
 		}
 		bid, _ := decimal.NewFromString(env.Data.Bid)
 		ask, _ := decimal.NewFromString(env.Data.Ask)

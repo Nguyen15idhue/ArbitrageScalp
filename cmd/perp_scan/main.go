@@ -79,6 +79,9 @@ type fillRow struct {
 	TMAEms        int64   `json:"t_mae_ms"`
 	OrderID       int64   `json:"order_id"`
 	CloseOrdID    int64   `json:"close_order_id"`
+	Hedged        bool    `json:"hedged"`
+	SpotEntryPx   string  `json:"spot_entry_px"`
+	SpotExitPx    string  `json:"spot_exit_px"`
 }
 
 type stats struct {
@@ -95,9 +98,10 @@ type stats struct {
 
 // lifetime holds totals across runs, seeded from SQLite at startup.
 type lifetime struct {
-	Fills   int     `json:"lifetime_fills"`
-	AvgNet  float64 `json:"lifetime_avg_net_bp"`
-	SumUSDT float64 `json:"lifetime_net_usdt"`
+	HedgeFails int     `json:"hedge_fails"`
+	Fills      int     `json:"lifetime_fills"`
+	AvgNet     float64 `json:"lifetime_avg_net_bp"`
+	SumUSDT    float64 `json:"lifetime_net_usdt"`
 }
 
 // restHealth is the result of the hourly MEXC REST probe. Prices never use
@@ -131,6 +135,12 @@ type gateCfg struct {
 	StopSigma         float64
 	MaxHold           time.Duration
 	MaxZoneMinutes    float64
+	Hedge             bool
+	MinResidualBP     float64
+	TargetNetBP       float64
+	BasisStopBP       float64
+	SpotExitWait      time.Duration
+	MinTradesPerMin   int
 	MinDislocToSpread float64
 }
 
@@ -290,6 +300,7 @@ func (s *stats) snapshot() map[string]any {
 			"fill_rate": fillRate, "active": active, "avg_markout10": avg10, "avg_markout60": avg60, "avg_net_bp": avgNet,
 			"uptime_s":       int(time.Since(s.start).Seconds()),
 			"lifetime_fills": s.Fills, "lifetime_avg_net_bp": s.AvgNet, "lifetime_net_usdt": s.SumUSDT,
+			"hedge_fails": s.HedgeFails, "waterfall": s.waterfall(),
 			"gate": map[string]any{
 				"min_z": s.gate.MinZ, "max_z": s.gate.MaxZ, "min_disloc_bp": s.gate.MinDislocBP,
 				"cooldown_s": int(s.gate.Cooldown.Seconds()), "max_active": s.gate.MaxActive,
@@ -336,7 +347,7 @@ func main() {
 	paramsPath := flag.String("params", "data/signal_params.json", "file median/sigma (sinh bởi cmd/fitparams)")
 	minZ := flag.Float64("min-z", 2.0, "z tối thiểu để vào lệnh")
 	maxZ := flag.Float64("max-z", 6.0, "z tối đa (chặn basis blowout)")
-	minDisloc := flag.Float64("min-disloc-bp", 30.0, "dislocation tối thiểu (bp) để bù phí (~18bp) và có đệm")
+	minDisloc := flag.Float64("min-disloc-bp", 45.0, "dislocation tối thiểu (bp) để bù phí (~18bp) và có đệm")
 	cooldown := flag.Duration("cooldown", 5*time.Minute, "thời gian chờ tối thiểu giữa 2 fill cùng coin")
 	maxSpotAge := flag.Int64("max-spot-age-ms", 2000, "tuổi tối đa của quote spot MEXC trước khi bỏ qua")
 	maxPerpAge := flag.Int64("max-perp-age-ms", 5000, "tuổi tối đa của quote perp Binance trước khi bỏ qua")
@@ -350,6 +361,12 @@ func main() {
 	healthEvery := flag.Duration("health-interval", time.Hour, "chu kỳ kiểm tra MEXC REST (0 = tắt)")
 	maxZone := flag.Float64("max-zone-minutes", 30, "nếu coin nằm trong gate liên tục quá lâu thì coi là regime break, không vào nữa")
 	minDislocToSpread := flag.Float64("min-disloc-to-spread", 2.0, "disloc phải >= bao nhiêu lần spot spread (0 = tắt)")
+	hedge := flag.Bool("hedge", false, "bật Phase 2: hedge spot MEXC cho mỗi lệnh perp")
+	minResidual := flag.Float64("min-residual-bp", 10, "thoát khi disloc còn <= mức này (bp)")
+	targetNet := flag.Float64("target-net-bp", 25, "thoát khi lãi ròng >= mức này (bp)")
+	basisStop := flag.Float64("basis-stop-bp", 15, "cắt lỗ khi disloc xấu đi quá mức này (bp)")
+	spotExitWait := flag.Duration("spot-exit-wait", 30*time.Second, "chờ khớp limit maker khi bán spot trước khi chuyển market")
+	minTradesPerMin := flag.Int("min-trades-per-min", 60, "số lệnh khớp perp mỗi phút tối thiểu (0 = tắt)")
 	flag.Parse()
 
 	cfg, err := config.Load(".env")
@@ -454,6 +471,12 @@ func main() {
 		TargetBP: *targetBP, StopBP: *stopBP, StopSigma: *stopSigma, MaxHold: *maxHold,
 		MaxZoneMinutes:    *maxZone,
 		MinDislocToSpread: *minDislocToSpread,
+		Hedge:             *hedge,
+		MinResidualBP:     *minResidual,
+		TargetNetBP:       *targetNet,
+		BasisStopBP:       *basisStop,
+		SpotExitWait:      *spotExitWait,
+		MinTradesPerMin:   *minTradesPerMin,
 	}
 	st := newStats(symbols, hub, gate)
 	if db != nil {
@@ -477,7 +500,7 @@ func main() {
 	for _, sym := range symbols {
 		p := pf.Symbols[sym]
 		ticks := hub.Subscribe(sym)
-		go worker(ctx, btc, run, st, sem, info[sym], signal.NewLive(p, hub, *maxSpotAge, *maxPerpAge), sym, gate, ticks)
+		go worker(ctx, btc, mcRest, hub, run, st, sem, info[sym], signal.NewLive(p, hub, *maxSpotAge, *maxPerpAge), sym, gate, ticks)
 	}
 	<-ctx.Done()
 	fmt.Println("Kết thúc.")
@@ -574,7 +597,7 @@ func waitFeed(ctx context.Context, symbols []string, hub *live.Hub, timeout time
 		missing, len(symbols), timeout, dead)
 }
 
-func worker(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st *stats, sem chan struct{},
+func worker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, hub *live.Hub, run *journal.Run, st *stats, sem chan struct{},
 	si *binance.SymbolInfo, sig *signal.Live, sym string, g gateCfg, ticks <-chan struct{}) {
 
 	if si == nil {
@@ -596,6 +619,17 @@ func worker(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st 
 		tick = decimal.New(1, -int32(priceDec(si)))
 	}
 	_ = btc.SetLeverage(ctx, sym, 1)
+
+	// Phase 2 needs the MEXC lot step before it can hedge.
+	var sm spotMeta
+	if g.Hedge {
+		meta, mErr := loadSpotMeta(ctx, mc, sym)
+		if mErr != nil {
+			st.error(sym, "spot meta: "+mErr.Error())
+			return
+		}
+		sm = meta
+	}
 
 	fills := 0
 	var lastAttemptMS, lastEvalMS, zoneStart, lastInMS, staleSinceMS int64
@@ -663,6 +697,9 @@ func worker(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st 
 			continue
 		}
 		st.inZone(sym)
+		if g.MinTradesPerMin > 0 && hub.TradesPerMin(sym, now.UnixMilli()) < g.MinTradesPerMin {
+			continue
+		}
 		if disloc < g.MinDislocBP || now.UnixMilli()-lastAttemptMS < g.Cooldown.Milliseconds() {
 			continue
 		}
@@ -682,7 +719,13 @@ func worker(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st 
 			return
 		}
 		lastAttemptMS = time.Now().UnixMilli()
-		if !tryProbe(ctx, btc, run, st, si, sig, sym, g, step, tick, minNotional, z, disloc, ticks) {
+		var ok bool
+		if g.Hedge {
+			ok = runHedgedPair(ctx, btc, mc, run, st, si, sm, sig, sym, g, step, tick, minNotional, z, disloc, ticks)
+		} else {
+			ok = tryProbe(ctx, btc, run, st, si, sig, sym, g, step, tick, minNotional, z, disloc, ticks)
+		}
+		if !ok {
 			<-sem
 			continue
 		}
@@ -1021,6 +1064,18 @@ func (s *stats) fillsCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.fills)
+}
+
+// waterfall returns the PnL attribution over the last hedged pairs.
+func (s *stats) waterfall() store.Waterfall {
+	if s.db == nil {
+		return store.Waterfall{}
+	}
+	w, err := s.db.Waterfall(20)
+	if err != nil {
+		return store.Waterfall{}
+	}
+	return w
 }
 
 // setHealth records the latest MEXC REST probe result.

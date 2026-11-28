@@ -44,6 +44,9 @@ func binanceRunPerpMulti(ctx context.Context, cfg *config.Config, symbols []stri
 				BidQty: t.BidQty, AskQty: t.AskQty,
 			})
 		},
+		func(symbol string, tsMS int64) {
+			hub.AddTrade(symbol, tsMS)
+		},
 		func(level, event, msg string, fields map[string]any) {
 			fmt.Printf("%s [%s] %s %v\n", time.Now().UTC().Format("15:04:05"), level, msg, fields)
 		})

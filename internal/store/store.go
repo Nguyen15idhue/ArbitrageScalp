@@ -29,8 +29,8 @@ type Attempt struct {
 	Reason    string
 }
 
-// Position is one round trip. It is inserted when the entry fills and updated
-// when the exit fills, so "status=open" is the live state.
+// Position is one round trip. In Phase 2 it holds four legs: perp sell,
+// spot buy, perp buy, spot sell.
 type Position struct {
 	ProbeID       string
 	RunID         string
@@ -63,6 +63,40 @@ type Position struct {
 	LatencyMS     int64
 	ExitReason    string
 	Maker         bool
+
+	// Phase 2 (paired) fields.
+	Hedged          bool
+	SpotEntryPx     string
+	SpotExitPx      string
+	SpotQty         string
+	FeeSpotEntry    string
+	FeeSpotExit     string
+	SpotSlipEntryBP float64
+	SpotSlipExitBP  float64
+	LegRiskBP       float64
+	BasisEntryBP    float64
+	BasisExitBP     float64
+}
+
+// Leg is one order of a pair, kept separately so a loss can be attributed.
+type Leg struct {
+	PairID    string
+	Seq       int
+	Venue     string // binance | mexc
+	Side      string // SELL | BUY
+	Type      string // GTX | MARKET | LIMIT_MAKER
+	OrderID   string
+	ClientID  string
+	TReqMS    int64
+	TFillMS   int64
+	PIntended string
+	PFill     string
+	Qty       string
+	Notional  string
+	FeeUSDT   string
+	SlipBP    float64
+	Maker     bool
+	Error     string
 }
 
 const schema = `
@@ -105,12 +139,6 @@ CREATE TABLE IF NOT EXISTS positions (
   fee_entry_usdt TEXT DEFAULT '0',
   fee_exit_usdt  TEXT DEFAULT '0',
   net_bp         REAL,
-  hedged_gross_bp REAL,
-  mfe_bp         REAL,
-  mae_bp         REAL,
-  t_mfe_ms       INTEGER,
-  t_mae_ms       INTEGER,
-  stop_bp_used   REAL,
   net_usdt       TEXT,
   markout_10_bp  REAL,
   markout_60_bp  REAL,
@@ -122,7 +150,50 @@ CREATE TABLE IF NOT EXISTS positions (
 );
 CREATE INDEX IF NOT EXISTS idx_positions_open ON positions(t_open_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status, t_open_ms DESC);
+CREATE TABLE IF NOT EXISTS legs (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  pair_id     TEXT NOT NULL,
+  seq         INTEGER NOT NULL,
+  venue       TEXT NOT NULL,
+  side        TEXT NOT NULL,
+  otype       TEXT NOT NULL,
+  order_id    TEXT,
+  client_id   TEXT,
+  t_req_ms    INTEGER,
+  t_fill_ms   INTEGER,
+  p_intended  TEXT,
+  p_fill      TEXT,
+  qty         TEXT,
+  notional    TEXT,
+  fee_usdt    TEXT,
+  slip_bp     REAL,
+  maker       INTEGER,
+  error       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_legs_pair ON legs(pair_id, seq);
 `
+
+// migrations are applied after the schema so an existing database picks up new
+// columns. Errors mentioning a duplicate column are expected and ignored.
+var migrations = []string{
+	`ALTER TABLE positions ADD COLUMN hedged_gross_bp REAL`,
+	`ALTER TABLE positions ADD COLUMN mfe_bp REAL`,
+	`ALTER TABLE positions ADD COLUMN mae_bp REAL`,
+	`ALTER TABLE positions ADD COLUMN t_mfe_ms INTEGER`,
+	`ALTER TABLE positions ADD COLUMN t_mae_ms INTEGER`,
+	`ALTER TABLE positions ADD COLUMN stop_bp_used REAL`,
+	`ALTER TABLE positions ADD COLUMN hedged INTEGER DEFAULT 0`,
+	`ALTER TABLE positions ADD COLUMN spot_entry_px TEXT`,
+	`ALTER TABLE positions ADD COLUMN spot_exit_px TEXT`,
+	`ALTER TABLE positions ADD COLUMN spot_qty TEXT`,
+	`ALTER TABLE positions ADD COLUMN fee_spot_entry TEXT DEFAULT '0'`,
+	`ALTER TABLE positions ADD COLUMN fee_spot_exit TEXT DEFAULT '0'`,
+	`ALTER TABLE positions ADD COLUMN spot_slip_entry_bp REAL`,
+	`ALTER TABLE positions ADD COLUMN spot_slip_exit_bp REAL`,
+	`ALTER TABLE positions ADD COLUMN leg_risk_bp REAL`,
+	`ALTER TABLE positions ADD COLUMN basis_entry_bp REAL`,
+	`ALTER TABLE positions ADD COLUMN basis_exit_bp REAL`,
+}
 
 // Open creates or opens the database and applies the schema.
 func Open(path string) (*Store, error) {
@@ -139,23 +210,13 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("schema: %w", err)
 	}
-	st := &Store{db: db}
-	// Additive migrations for databases created by an older build.
-	migrations := []string{
-		`ALTER TABLE positions ADD COLUMN hedged_gross_bp REAL`,
-		`ALTER TABLE positions ADD COLUMN mfe_bp REAL`,
-		`ALTER TABLE positions ADD COLUMN mae_bp REAL`,
-		`ALTER TABLE positions ADD COLUMN t_mfe_ms INTEGER`,
-		`ALTER TABLE positions ADD COLUMN t_mae_ms INTEGER`,
-		`ALTER TABLE positions ADD COLUMN stop_bp_used REAL`,
-	}
 	for _, m := range migrations {
 		if _, err := db.Exec(m); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			_ = db.Close()
 			return nil, fmt.Errorf("migrate: %w", err)
 		}
 	}
-	return st, nil
+	return &Store{db: db}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -176,6 +237,21 @@ func (s *Store) AddAttempt(a Attempt) error {
 	return err
 }
 
+// AddLeg records one order of a pair.
+func (s *Store) AddLeg(l Leg) error {
+	maker := 0
+	if l.Maker {
+		maker = 1
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO legs(pair_id, seq, venue, side, otype, order_id, client_id, t_req_ms,
+		                  t_fill_ms, p_intended, p_fill, qty, notional, fee_usdt, slip_bp, maker, error)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		l.PairID, l.Seq, l.Venue, l.Side, l.Type, l.OrderID, l.ClientID, l.TReqMS,
+		l.TFillMS, l.PIntended, l.PFill, l.Qty, l.Notional, l.FeeUSDT, l.SlipBP, maker, l.Error)
+	return err
+}
+
 // OpenPosition records a filled entry. status='open' until Closed is called.
 func (s *Store) OpenPosition(p Position) error {
 	p.Status = "open"
@@ -183,13 +259,19 @@ func (s *Store) OpenPosition(p Position) error {
 	if p.Maker {
 		maker = 1
 	}
+	hedged := 0
+	if p.Hedged {
+		hedged = 1
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO positions(
 		   probe_id, run_id, coin, t_open_ms, p_open, qty, notional_usdt, z, disloc_bp,
-		   order_id, status, fee_entry_usdt, latency_ms, maker)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		   order_id, status, fee_entry_usdt, latency_ms, maker,
+		   hedged, spot_entry_px, spot_qty, fee_spot_entry, spot_slip_entry_bp, basis_entry_bp)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		p.ProbeID, p.RunID, p.Coin, p.TOpenMS, p.POpen, p.Qty, p.Notional, p.Z, p.DislocBP,
-		p.OrderID, p.Status, p.FeeEntry, p.LatencyMS, maker)
+		p.OrderID, p.Status, p.FeeEntry, p.LatencyMS, maker,
+		hedged, p.SpotEntryPx, p.SpotQty, p.FeeSpotEntry, p.SpotSlipEntryBP, p.BasisEntryBP)
 	return err
 }
 
@@ -198,14 +280,49 @@ func (s *Store) ClosePosition(p Position) error {
 	_, err := s.db.Exec(
 		`UPDATE positions SET
 		   status='closed', t_close_ms=?, p_close=?, close_order_id=?,
-		   fee_entry_usdt=?, fee_exit_usdt=?, net_bp=?, net_usdt=?, hedged_gross_bp=?,
+		   fee_entry_usdt=?, fee_exit_usdt=?, net_bp=?, net_usdt=?,
+		   markout_10_bp=?, markout_60_bp=?, ttf_ms=?, hold_ms=?, exit_reason=?,
 		   mfe_bp=?, mae_bp=?, t_mfe_ms=?, t_mae_ms=?, stop_bp_used=?,
-		   markout_10_bp=?, markout_60_bp=?, ttf_ms=?, hold_ms=?, exit_reason=?
+		   spot_exit_px=?, fee_spot_exit=?, spot_slip_exit_bp=?, leg_risk_bp=?,
+		   basis_exit_bp=?, hedged_gross_bp=?
 		 WHERE probe_id=?`,
-		p.TCloseMS, p.PClose, p.CloseOrder, p.FeeEntry, p.FeeExit, p.NetBP, p.NetUSDT, p.HedgedGrossBP,
+		p.TCloseMS, p.PClose, p.CloseOrder, p.FeeEntry, p.FeeExit, p.NetBP, p.NetUSDT,
+		p.Markout10, p.Markout60, p.TTFms, p.HoldMS, p.ExitReason,
 		p.MFEBP, p.MAEBP, p.TMFEms, p.TMAEms, p.StopBPUsed,
-		p.Markout10, p.Markout60, p.TTFms, p.HoldMS, p.ExitReason, p.ProbeID)
+		p.SpotExitPx, p.FeeSpotExit, p.SpotSlipExitBP, p.LegRiskBP,
+		p.BasisExitBP, p.HedgedGrossBP, p.ProbeID)
 	return err
+}
+
+const closedCols = `probe_id, run_id, coin, t_open_ms, p_open, qty, notional_usdt, z, disloc_bp,
+	COALESCE(order_id,0), status, COALESCE(t_close_ms,0), COALESCE(p_close,''), COALESCE(close_order_id,0),
+	COALESCE(fee_entry_usdt,'0'), COALESCE(fee_exit_usdt,'0'),
+	COALESCE(net_bp,0), COALESCE(net_usdt,'0'), COALESCE(hedged_gross_bp,0),
+	COALESCE(mfe_bp,0), COALESCE(mae_bp,0), COALESCE(t_mfe_ms,0), COALESCE(t_mae_ms,0), COALESCE(stop_bp_used,0),
+	COALESCE(markout_10_bp,0), COALESCE(markout_60_bp,0),
+	COALESCE(ttf_ms,0), COALESCE(hold_ms,0), COALESCE(latency_ms,0),
+	COALESCE(exit_reason,''), COALESCE(maker,0),
+	COALESCE(hedged,0), COALESCE(spot_entry_px,''), COALESCE(spot_exit_px,''), COALESCE(spot_qty,''),
+	COALESCE(fee_spot_entry,'0'), COALESCE(fee_spot_exit,'0'),
+	COALESCE(spot_slip_entry_bp,0), COALESCE(spot_slip_exit_bp,0), COALESCE(leg_risk_bp,0),
+	COALESCE(basis_entry_bp,0), COALESCE(basis_exit_bp,0)`
+
+func scanPosition(rows *sql.Rows) (Position, error) {
+	var p Position
+	var maker, hedged int
+	err := rows.Scan(&p.ProbeID, &p.RunID, &p.Coin, &p.TOpenMS, &p.POpen, &p.Qty, &p.Notional,
+		&p.Z, &p.DislocBP, &p.OrderID, &p.Status, &p.TCloseMS, &p.PClose, &p.CloseOrder,
+		&p.FeeEntry, &p.FeeExit, &p.NetBP, &p.NetUSDT, &p.HedgedGrossBP,
+		&p.MFEBP, &p.MAEBP, &p.TMFEms, &p.TMAEms, &p.StopBPUsed,
+		&p.Markout10, &p.Markout60, &p.TTFms, &p.HoldMS, &p.LatencyMS,
+		&p.ExitReason, &maker,
+		&hedged, &p.SpotEntryPx, &p.SpotExitPx, &p.SpotQty,
+		&p.FeeSpotEntry, &p.FeeSpotExit,
+		&p.SpotSlipEntryBP, &p.SpotSlipExitBP, &p.LegRiskBP,
+		&p.BasisEntryBP, &p.BasisExitBP)
+	p.Maker = maker == 1
+	p.Hedged = hedged == 1
+	return p, err
 }
 
 // RecentClosed returns the latest closed round trips, newest first.
@@ -214,33 +331,19 @@ func (s *Store) RecentClosed(limit int) ([]Position, error) {
 		limit = 200
 	}
 	rows, err := s.db.Query(
-		`SELECT probe_id, run_id, coin, t_open_ms, p_open, qty, notional_usdt, z, disloc_bp,
-		        COALESCE(order_id,0), status, COALESCE(t_close_ms,0), COALESCE(p_close,''), COALESCE(close_order_id,0),
-		        COALESCE(fee_entry_usdt,'0'), COALESCE(fee_exit_usdt,'0'),
-		        COALESCE(net_bp,0), COALESCE(net_usdt,'0'), COALESCE(hedged_gross_bp,0),
-		        COALESCE(mfe_bp,0), COALESCE(mae_bp,0), COALESCE(t_mfe_ms,0), COALESCE(t_mae_ms,0), COALESCE(stop_bp_used,0),
-		        COALESCE(markout_10_bp,0), COALESCE(markout_60_bp,0),
-		        COALESCE(ttf_ms,0), COALESCE(hold_ms,0), COALESCE(latency_ms,0),
-		        COALESCE(exit_reason,''), COALESCE(maker,0)
-		 FROM positions WHERE status='closed' ORDER BY t_close_ms DESC LIMIT ?`, limit)
+		`SELECT `+closedCols+` FROM positions WHERE status='closed'
+		 ORDER BY t_close_ms DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Position
 	for rows.Next() {
-		var p Position
-		var maker int
-		if err := rows.Scan(&p.ProbeID, &p.RunID, &p.Coin, &p.TOpenMS, &p.POpen, &p.Qty, &p.Notional,
-			&p.Z, &p.DislocBP, &p.OrderID, &p.Status, &p.TCloseMS, &p.PClose, &p.CloseOrder,
-			&p.FeeEntry, &p.FeeExit, &p.NetBP, &p.NetUSDT, &p.HedgedGrossBP,
-			&p.MFEBP, &p.MAEBP, &p.TMFEms, &p.TMAEms, &p.StopBPUsed,
-			&p.Markout10, &p.Markout60, &p.TTFms, &p.HoldMS, &p.LatencyMS,
-			&p.ExitReason, &maker); err != nil {
+		p, err := scanPosition(rows)
+		if err != nil {
 			// One malformed historical row must not wipe the whole view.
 			continue
 		}
-		p.Maker = maker == 1
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -307,6 +410,41 @@ func (s *Store) Daily(days int) ([]Daily, error) {
 		out = append(out, d)
 	}
 	return out, rows.Err()
+}
+
+// Waterfall aggregates the PnL attribution over the last n closed pairs.
+type Waterfall struct {
+	N              int     `json:"n"`
+	BasisCaptureBP float64 `json:"basis_capture_bp"`
+	FeeBP          float64 `json:"fee_bp"`
+	SpotSlipBP     float64 `json:"spot_slip_bp"`
+	PerpExitSlipBP float64 `json:"perp_exit_slip_bp"`
+	LegRiskBP      float64 `json:"leg_risk_bp"`
+	NetBP          float64 `json:"net_bp"`
+	NetUSDT        float64 `json:"net_usdt"`
+	HedgeFails     int     `json:"hedge_fails"`
+}
+
+func (s *Store) Waterfall(n int) (Waterfall, error) {
+	if n <= 0 {
+		n = 20
+	}
+	row := s.db.QueryRow(`
+		SELECT COUNT(*),
+		       COALESCE(AVG(basis_entry_bp - basis_exit_bp),0),
+		       COALESCE(AVG((COALESCE(fee_entry_usdt,'0') + COALESCE(fee_exit_usdt,'0'))),0),
+		       COALESCE(AVG(spot_slip_entry_bp + spot_slip_exit_bp),0),
+		       COALESCE(AVG(leg_risk_bp),0),
+		       COALESCE(AVG(net_bp),0),
+		       COALESCE(SUM(CAST(net_usdt AS REAL)),0)
+		FROM (SELECT * FROM positions WHERE status='closed' AND hedged=1
+		      ORDER BY t_close_ms DESC LIMIT ?)`, n)
+	var w Waterfall
+	if err := row.Scan(&w.N, &w.BasisCaptureBP, &w.FeeBP, &w.SpotSlipBP,
+		&w.LegRiskBP, &w.NetBP, &w.NetUSDT); err != nil {
+		return w, err
+	}
+	return w, nil
 }
 
 // NowMS is a helper for callers that only need a timestamp.

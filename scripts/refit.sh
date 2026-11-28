@@ -28,7 +28,7 @@ log "bắt đầu fit"
 if ! ./fitparams \
     -symbols-file data/universe.json \
     -minutes 2880 -eval-minutes 1440 \
-    -min-opps-per-day 0.05 -min-sigma-bp 4 -limit 60 \
+    -min-opps-per-day 0.05 -min-sigma-bp 4 -limit 60 -min-disloc-bp 45 -min-z 2 -max-z 6 \
     -sleep 800ms -out "$NEXT" >>"$LOG" 2>&1; then
   log "fit lỗi -> giữ params cũ"
   rm -f "$NEXT"

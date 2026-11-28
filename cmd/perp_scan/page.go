@@ -26,6 +26,8 @@ th{color:var(--d);font-size:12px;font-weight:500}tr:last-child td{border-bottom:
 <table><thead><tr><th>Thời gian</th><th>Coin</th><th>z</th><th>Disloc</th><th>Giá khớp</th><th>Lat</th><th>TTF</th><th>Hold</th><th>Net bp</th><th>Net $</th><th>Hedged bp</th><th>MFE</th><th>MAE</th><th>MO@10s</th><th>MO@60s</th><th>Fee</th><th>Exit</th><th>Maker</th></tr></thead><tbody id="fills"><tr><td colspan="18" class="d" style="text-align:center">chưa có fill</td></tr></tbody></table>
 <h2>Vị thế đang mở</h2>
 <table><thead><tr><th>Coin</th><th>Giá vào</th><th>Disloc lúc vào</th><th>Disloc hiện tại</th><th>Đã giữ</th><th>Order ID</th></tr></thead><tbody id="pos"><tr><td colspan="6" class="d" style="text-align:center">không có vị thế</td></tr></tbody></table>
+<h2>Thác nước PnL (20 cặp gần nhất)</h2>
+<table><thead><tr><th>Thành phần</th><th>bp</th><th>Giải thích</th></tr></thead><tbody id="wf"><tr><td colspan="3" class="d" style="text-align:center">chưa có cặp hedged</td></tr></tbody></table>
 <div class="err" id="err"></div>
 <div class="d" id="quiet"></div>
 </main><footer>1 process · 1 port · <b>Phase 0.5 chỉ đặt lệnh trên Binance USDⓈ-M perp; MEXC không có lệnh nào (hedge spot chỉ ở Phase 2)</b> · giá qua WebSocket, không poll REST · vào khi 2≤z≤6 và disloc≥30bp · size $5 · tối đa 6 vị thế · thoát khi disloc còn 30% hoặc lỗ 25bp hoặc 60s. Làm mới 2s.</footer>
@@ -67,6 +69,16 @@ $('syms').innerHTML=(d.symbols||[]).map(s=>{
 }).join('')||'<tr><td colspan="14" class="d">—</td></tr>';
 $('fills').innerHTML=(d.fills||[]).map(f=>'<tr><td>'+new Date(f.time).toLocaleTimeString('vi-VN')+'</td><td>'+f.symbol+'</td><td>'+fmt(f.z)+'</td><td>'+fmt(f.disloc_bp)+'</td><td>'+f.p_fill+'</td><td class="d">'+(f.latency_ms||0)+'ms</td><td>'+ttf(f.ttf_ms)+'</td><td>'+ttf(f.hold_ms)+'</td><td class="'+(f.net_bp>=0?'ok':'bad')+'">'+fmt(f.net_bp)+'</td><td class="'+(f.net_bp>=0?'ok':'bad')+'">'+fmt(f.net_usdt,4)+'</td><td class="'+(f.hedged_gross_bp>=0?'ok':'bad')+'">'+fmt(f.hedged_gross_bp)+'</td><td class="ok">'+fmt(f.mfe_bp)+'</td><td class="bad">'+fmt(f.mae_bp)+'</td><td class="'+(f.markout10>=0?'ok':'bad')+'">'+fmt(f.markout10)+'</td><td class="'+(f.markout60>=0?'ok':'bad')+'">'+fmt(f.markout60)+'</td><td class="d">'+fmt(f.fee,4)+'</td><td class="d">'+(f.exit_reason||'—')+'</td><td>'+(f.maker?'✓':'✗')+'</td></tr>').join('')||'<tr><td colspan="18" class="d" style="text-align:center">chưa có fill</td></tr>';
 $('pos').innerHTML=(d.positions||[]).map(p=>'<tr><td>'+p.symbol+'</td><td>'+p.entry_px+'</td><td>'+fmt(p.entry_disloc_bp)+'</td><td class="'+((p.now_disloc_bp)<=(p.entry_disloc_bp*0.3)?'ok':'w')+'">'+fmt(p.now_disloc_bp)+'</td><td>'+ttf(Date.now()-p.entry_ms)+'</td><td class="d">'+p.order_id+'</td></tr>').join('')||'<tr><td colspan="6" class="d" style="text-align:center">không có vị thế</td></tr>';
+const w=d.overview.waterfall||{};
+if(w.n>0){
+ $('wf').innerHTML=[
+  ['Basis hội tụ (gộp)',w.basis_capture_bp,'ok','disloc vào − disloc ra'],
+  ['Phí 4 chân',-w.fee_bp,'bad','maker perp + taker spot + phí ra'],
+  ['Trượt giá spot',-w.spot_slip_bp,'bad','mua ask, bán bid'],
+  ['Leg risk',-w.leg_risk_bp,'bad','lệch do vào 2 chân lệch thời điểm'],
+  ['<b>Net</b>',w.net_bp,w.net_bp>=0?'ok':'bad',fmt(w.net_usdt,4)+' USDT trên '+w.n+' cặp']
+ ].map(([k,v,cls,note])=>'<tr><td>'+k+'</td><td class="'+cls+'">'+fmt(v)+'</td><td class="d">'+note+'</td></tr>').join('');
+}else{$('wf').innerHTML='<tr><td colspan="3" class="d" style="text-align:center">chưa có cặp hedged</td></tr>';}
 const errs=[],quiet=[];
 (d.symbols||[]).forEach(s=>{ if(!s.last_error) return; const m=String(s.last_error); const line=s.symbol+': '+(m.startsWith(s.symbol+': ')?m.slice(s.symbol.length+2):m); (m.indexOf('stale')>=0?quiet:errs).push(line); });
 $('err').textContent=errs.join(' | ');

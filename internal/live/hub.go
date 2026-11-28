@@ -50,21 +50,24 @@ func (q Quote) AgeMS(nowMS int64) int64 {
 // Hub holds the last spot (MEXC) and perp (Binance) quote per symbol.
 // Safe for concurrent use; one writer per venue is expected.
 type Hub struct {
-	mu    sync.RWMutex
-	spot  map[string]Quote
-	perp  map[string]Quote
-	subs  map[string]chan struct{}
-	sUpd  uint64
-	pUpd  uint64
-	sLast int64
-	pLast int64
+	mu     sync.RWMutex
+	spot   map[string]Quote
+	perp   map[string]Quote
+	subs   map[string]chan struct{}
+	rateMu sync.Mutex
+	rates  map[string]*rate
+	sUpd   uint64
+	pUpd   uint64
+	sLast  int64
+	pLast  int64
 }
 
 func NewHub() *Hub {
 	return &Hub{
-		spot: map[string]Quote{},
-		perp: map[string]Quote{},
-		subs: map[string]chan struct{}{},
+		spot:  map[string]Quote{},
+		perp:  map[string]Quote{},
+		subs:  map[string]chan struct{}{},
+		rates: map[string]*rate{},
 	}
 }
 
@@ -130,6 +133,68 @@ func (h *Hub) Perp(symbol string) (Quote, bool) {
 	q, ok := h.perp[symbol]
 	h.mu.RUnlock()
 	return q, ok
+}
+
+// rate tracks activity per symbol in 60 one-second buckets. It is the cheapest
+// honest liquidity measure: a dead book cannot fill a maker order, and the coins
+// with under 60 trades/minute lost money on every fill we observed.
+type rate struct {
+	buckets [60]int32
+	sec     int64
+}
+
+// AddTrade records one trade at the given venue timestamp.
+func (h *Hub) AddTrade(symbol string, tsMS int64) {
+	if tsMS == 0 {
+		tsMS = time.Now().UnixMilli()
+	}
+	h.rateMu.Lock()
+	defer h.rateMu.Unlock()
+	r := h.rates[symbol]
+	if r == nil {
+		r = &rate{sec: tsMS / 1000}
+		h.rates[symbol] = r
+	}
+	sec := tsMS / 1000
+	h.advance(r, sec)
+	r.buckets[sec%60]++
+}
+
+// TradesPerMin reports how many trades printed in the last 60 seconds.
+func (h *Hub) TradesPerMin(symbol string, nowMS int64) int {
+	h.rateMu.Lock()
+	defer h.rateMu.Unlock()
+	r := h.rates[symbol]
+	if r == nil {
+		return 0
+	}
+	h.advance(r, nowMS/1000)
+	sum := 0
+	for _, v := range r.buckets {
+		sum += int(v)
+	}
+	return sum
+}
+
+// advance zeroes the buckets skipped since the last trade.
+func (h *Hub) advance(r *rate, sec int64) {
+	if r.sec == 0 {
+		r.sec = sec
+		return
+	}
+	if sec <= r.sec {
+		return
+	}
+	gap := sec - r.sec
+	if gap >= 60 {
+		r.buckets = [60]int32{}
+		r.sec = sec
+		return
+	}
+	for s := r.sec + 1; s <= sec; s++ {
+		r.buckets[s%60] = 0
+	}
+	r.sec = sec
 }
 
 // Health reports feed liveness so the dashboard can show data problems.

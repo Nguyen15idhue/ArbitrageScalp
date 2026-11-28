@@ -47,11 +47,11 @@ API = "http://127.0.0.1:8080/api/summary"
 GATE = {
     "min-z": "2.0",
     "max-z": "6.0",
-    "min-disloc-bp": "30",
+    "min-disloc-bp": "45",
 }
-MAX_ACTIVE = "6"
+MAX_ACTIVE = "3"
 COOLDOWN = "60s"
-SIZE = "5"
+SIZE = "10"
 PER_SYMBOL = "5"
 MINUTES = "480"
 
@@ -61,6 +61,8 @@ FEED_DEAD_MS = 60_000
 FEED_RESTART_LIMIT = 3
 FILL_MARKOUT_LIMIT = -10.0
 FILL_MARKOUT_MIN_N = 10
+NET_STOP_BP = -25.0
+HEDGE_FAIL_LIMIT = 3
 PARAMS_WARN_DAYS = 7
 
 
@@ -147,7 +149,9 @@ def restart() -> None:
            "--max-active", MAX_ACTIVE, "--cooldown", COOLDOWN,
            "--max-spot-spread-bp", "25", "--max-perp-spread-bp", "15",
            "--min-disloc-to-spread", "2",
-           "--target-bp", "18", "--stop-bp", "15", "--stop-sigma", "1.2", "--max-hold", "60s",
+           "--target-bp", "18", "--stop-bp", "15", "--stop-sigma", "1.2", "--max-hold", "30m",
+           "--hedge", "--min-residual-bp", "10", "--target-net-bp", "25",
+           "--basis-stop-bp", "15", "--spot-exit-wait", "30s",
            "--max-zone-minutes", "30",
            "--params", "data/signal_params.json", "--listen", ":8080"]
     for k, v in GATE.items():
@@ -209,6 +213,7 @@ def main() -> None:
         log("STOP tồn tại từ trước — guard không chạy. Xoá STOP để chạy lại.")
         sys.exit(0)
 
+    hedge_base = 0
     syms = symbols_from_params()
     log(f"guard start | coin={len(syms)} | duration={args.duration or 'vô hạn'}s")
     if not syms:
@@ -223,6 +228,7 @@ def main() -> None:
     feed_restarts = 0
     last_log = 0.0
     last_params_warn = 0.0
+    hedge_base = 0
     end = time.time() + args.duration if args.duration > 0 else float("inf")
 
     while time.time() < end:

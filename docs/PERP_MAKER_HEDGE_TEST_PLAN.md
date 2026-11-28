@@ -387,6 +387,41 @@ Bài học: **thoát theo basis hội tụ là đúng cho chiến lược có he
 
 ## 9. Phase 2 — Mechanics live (không phải PnL gate)
 
+### 9.2 Triển khai Phase 2 (2026-11-28)
+
+Đã bật trên VPS: `--hedge`, size **$10**, **3 cặp** đồng thời, 40 coin, gate **disloc ≥ 45 bp**, lọc thanh khoản **≥ 60 trade/phút**.
+
+**Bốn chân, thứ tự cố định:**
+
+```
+VÀO   1. Binance perp SELL GTX @ ask      (maker 2 bp)
+      2. MEXC spot   BUY market @ ask     (taker 5 bp + nửa spread)
+GIỮ   thoát khi: disloc ≤ 10 | net ≥ 25 | disloc ≥ D0+15 | 30 phút
+RA    3. Binance perp BUY GTX @ bid       (maker 2 bp, fallback market)
+      4. MEXC spot   SELL LIMIT_MAKER @ ask (0% phí, fallback market sau 30 s)
+```
+
+**Vì sao perp trước:** nếu spot trước mà perp không khớp thì đã trả 5 bp vô ích và phải bán lại thêm 5 bp. Perp trước, không khớp thì mất 0.
+
+**Ma sát thực tế:** perp 2+2, spot taker 5+0 (maker), spread 5–12 → **14–21 bp**. Vì vậy gate 45 bp mới có đệm.
+
+**Quản trị lỗi:**
+
+| Tình huống | Hành động |
+|---|---|
+| Spot hedge lỗi/khớp thiếu | **Mua lại perp ngay**, đếm `hedge_fail` |
+| Perp exit không khớp 2 s | Market reduceOnly |
+| Spot sell không khớp 30 s | Market sell phần còn lại |
+| MEXC REST chết | Chặn vào lệnh mới |
+| 3 hedge fail trong 1 run | Guard dừng branch |
+| Net TB 10 cặp < −25 bp | Guard dừng branch |
+
+**Kế toán:** bảng `legs` ghi từng chân (order id, giá, qty, phí, slippage, latency). Bảng `positions` giữ thác nước: `basis_entry/exit`, `spot_slip_entry/exit`, `leg_risk`, `fee_spot_*` → khi lỗ biết ngay lỗ ở đâu.
+
+**Đo được trước khi chạy:** universe 42 coin (spread spot ≤20 bp, volume ≥$100k) chỉ còn **3 coin từng chạm 45 bp** trong 1 ngày, tổng ~47 phút-coin/ngày. Đây là hệ quả cấu trúc: coin có spot spread hẹp thì basis ít dao động. Kỳ vọng 2–5 cặp/ngày.
+
+---
+
 Chỉ chạy nếu Gate 1 đạt.
 
 - 3–5 coin thanh khoản; size $5–10; tối đa 2 vị thế; cooldown 15–20 phút.
