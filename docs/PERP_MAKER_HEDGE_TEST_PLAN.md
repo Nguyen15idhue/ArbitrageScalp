@@ -313,7 +313,38 @@ net ≈ h × disloc − friction        h ≈ 0,8 (tỷ lệ dislocation hồi �
 
 **Loại bỏ có chủ đích:** SEI, ORDI, APT, ARB, OP có volume MEXC spot chỉ **$33–61k/ngày** — sổ lệnh gần như chết. Chân hedge spot taker của Phase 2 sẽ mất 15–25 bp spread trên các coin này.
 
-**Vận hành:** `max-active = 6` (6 × $5 = $30 notional trên $99 balance, 1x), cooldown **60 giây** giữa 2 lần đặt lệnh cùng coin (để một episode 2–4 phút có 2–4 lần requote), mỗi coin tối đa 5 fill.
+**Vận hành:** `max-active = 6` (6 × $5 = $30 notional trên $99 balance, 1x); cooldown **60 giây** giữa 2 lần đặt lệnh cùng coin; mỗi coin tối đa 5 fill; vào lệnh khi `disloc ≥ 2 × spot_spread` (chặn nhiễu bid-ask), `spot_spread ≤ 25 bp`, `perp_spread ≤ 15 bp`.
+
+### 7.3 Kế toán PnL và lưu trữ (2026-11-28)
+
+**Ba lỗi kế toán đã sửa:**
+
+| Lỗi | Hậu quả | Cách sửa |
+|---|---|---|
+| Đọc `userTrades` ngay sau khi khớp | Binance index trễ → phí = 0 → Net báo cao ~7 bp | Retry 5 lần × 150 ms, fallback phí lý thuyết (2 bp maker / 5 bp taker) |
+| Dùng bid snapshot làm giá đóng | Gross lệch thêm nửa spread | Dùng `avgPrice` của chính lệnh đóng |
+| Không tách PnL perp-only khỏi PnL có hedge | Tưởng lệnh lỗ/lãi sai bản chất | Thêm `hedged_gross_bp` |
+
+**`hedged_gross_bp` = basis lúc vào − basis lúc đóng.** Đây là thứ chân hedge spot khoá lại, tức lợi nhuận của chiến lược thật. `net_bp` là tiền thật trong tài khoản khi chỉ cầm perp, nên vẫn còn beta thị trường.
+
+Ví dụ DYMUSDT (2026-11-28): vào ở disloc 97 bp, thoát ở 29 bp (target).
+
+| Số | Giá trị | Nghĩa |
+|---|---:|---|
+| `net_bp` (perp-only) | **−16,6 bp** | Giá perp tăng sau khi bán → lỗ thật −$0,0083 |
+| `hedged_gross_bp` | **≈ +68 bp** | Basis hội tụ 68 bp — chiến lược có hedge ăn được |
+| Phí | 7 bp | 2 bp maker + 5 bp taker |
+
+Bài học: **thoát theo basis hội tụ là đúng cho chiến lược có hedge, nhưng không đảm bảo lãi khi chỉ cầm perp.** Vì vậy phải đọc cả hai cột, không chỉ `net_bp`.
+
+**SQLite (`data/phase05.db`)** — bảng `runs`, `attempts`, `positions`:
+
+- Mỗi attempt ghi `result` (filled/miss/reject), `z`, `disloc_bp`, `latency_ms`, `order_id`.
+- Mỗi vòng ghi `p_open`, `p_close`, `fee_entry`, `fee_exit`, `net_bp`, `net_usdt`, `hedged_gross_bp`, `markout`, `exit_reason`, cả hai `order_id`.
+- Dashboard **seed lại từ DB khi restart** → lịch sử fill và trí nhớ của guard không mất.
+- `status='open'` là nguồn sự thật để phát hiện vị thế mồ côi.
+
+**Guard:** ngưỡng phí bất thường nâng từ 4 bp lên **12 bp** (chuẩn là 7 bp; 10 bp = entry taker).
 
 ---
 

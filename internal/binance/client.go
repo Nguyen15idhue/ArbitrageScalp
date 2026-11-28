@@ -108,6 +108,10 @@ type Ticker24h struct {
 	QuoteVolume decimal.Decimal `json:"quoteVolume"`
 	Volume      decimal.Decimal `json:"volume"`
 	LastPrice   decimal.Decimal `json:"lastPrice"`
+	// Count is the number of trades in the window. High volume with very few
+	// trades means a dead book carrying one whale, which will not fill a maker
+	// order.
+	Count int64 `json:"count"`
 }
 
 func (c *Client) Ticker24h(ctx context.Context) ([]Ticker24h, error) {

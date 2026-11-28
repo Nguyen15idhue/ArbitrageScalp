@@ -125,6 +125,27 @@ func (m *Live) Z() (float64, error) {
 	return z, err
 }
 
+// Stats returns the current distribution in basis points.
+func (m *Live) Stats() (medianBP, sigmaBP float64) {
+	medianBP, sigmaBP = m.staticMedian*10000, m.staticSigma*10000
+	if m.win.Ready() {
+		medianBP, sigmaBP, _ = m.win.Stats()
+	}
+	return medianBP, sigmaBP
+}
+
+// Score evaluates a quote pair against the current distribution without
+// appending to the window. Used to re-validate the gate on a freshly fetched
+// book right before placing an order.
+func (m *Live) Score(spot, perp live.Quote) (z, dislocBP float64) {
+	medianBP, sigmaBP := m.Stats()
+	if sigmaBP <= 0 {
+		return 0, 0
+	}
+	dislocBP = BasisBP(spot, perp) - medianBP
+	return dislocBP / sigmaBP, dislocBP
+}
+
 // BasisBP converts a spot/perp quote pair into the basis in basis points.
 func BasisBP(spot, perp live.Quote) float64 {
 	sm := spot.Mid()

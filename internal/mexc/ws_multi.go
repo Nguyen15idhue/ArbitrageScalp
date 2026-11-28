@@ -14,7 +14,7 @@ import (
 
 // maxStreamsPerConn keeps us well under the venue limit of 30 streams per
 // connection while still covering every symbol on the watchlist.
-const maxStreamsPerConn = 10
+const maxStreamsPerConn = 15
 
 // MultiOptions describes a MEXC spot protobuf bookTicker feed over one or more
 // websocket connections.

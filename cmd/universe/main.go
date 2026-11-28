@@ -42,6 +42,7 @@ type filters struct {
 	MaxSpotSpreadBP float64 `json:"max_spot_spread_bp"`
 	MaxPerpSpreadBP float64 `json:"max_perp_spread_bp"`
 	MinTopUSDT      float64 `json:"min_top_usdt"`
+	MinPerpTrades   int64   `json:"min_perp_trades"`
 	Limit           int     `json:"limit"`
 }
 
@@ -59,6 +60,7 @@ func main() {
 		maxSpotSprd = flag.Float64("max-spot-spread-bp", 12, "spread spot MEXC tối đa (bp)")
 		maxPerpSprd = flag.Float64("max-perp-spread-bp", 5, "spread perp Binance tối đa (bp)")
 		minTop      = flag.Float64("min-top-usdt", 200, "notional top-of-book tối thiểu mỗi bên (USDT)")
+		minTrades   = flag.Int64("min-perp-trades", 5000, "số lệnh khớp 24h tối thiểu trên perp (sổ lệnh thật sự sống)")
 		limit       = flag.Int("limit", 80, "số symbol tối đa đưa vào bước fit")
 		outJSON     = flag.String("out", "data/universe.json", "file JSON đầu ra")
 		outTXT      = flag.String("out-txt", "data/universe.txt", "file danh sách symbol")
@@ -145,6 +147,9 @@ func main() {
 		if mVol < *minMEXCVol/1e6 || bVol < *minPerpVol/1e6 {
 			continue
 		}
+		if b.Count < *minTrades {
+			continue
+		}
 		ss := spreadBP(m.BidPrice, m.AskPrice)
 		ps := spreadBP(bk.BidPrice, bk.AskPrice)
 		if ss > *maxSpotSprd || ps > *maxPerpSprd {
@@ -183,6 +188,7 @@ func main() {
 			MaxSpotSpreadBP: *maxSpotSprd,
 			MaxPerpSpreadBP: *maxPerpSprd,
 			MinTopUSDT:      *minTop,
+			MinPerpTrades:   *minTrades,
 			Limit:           *limit,
 		},
 		Symbols: symbols,

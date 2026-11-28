@@ -21,21 +21,24 @@ th{color:var(--d);font-size:12px;font-weight:500}tr:last-child td{border-bottom:
 <div class="feed" id="feed">đang kiểm tra feed…</div>
 <div class="feed" style="margin-top:8px"><span id="gate" class="d">Gate: …</span></div>
 <h2>Tín hiệu theo coin</h2>
-<table><thead><tr><th>Coin</th><th>z</th><th>Age</th><th>Spot mid</th><th>Perp mid</th><th>Basis (bp)</th><th>Disloc (bp)</th><th>In zone (s)</th><th>Attempts</th><th>Fills</th><th>Markout@10s</th><th>Markout@60s</th><th>TTF</th><th>Trạng thái</th></tr></thead><tbody id="syms"><tr><td colspan="14" class="d" style="text-align:center">đang tải</td></tr></tbody></table>
+<table><thead><tr><th>Coin</th><th>z</th><th>Age</th><th>Spot mid</th><th>Perp mid</th><th>Basis (bp)</th><th>Disloc (bp)</th><th>In zone</th><th>Attempts</th><th>Fills</th><th>Markout@10s</th><th>Markout@60s</th><th>TTF</th><th>Trạng thái</th></tr></thead><tbody id="syms"><tr><td colspan="14" class="d" style="text-align:center">đang tải</td></tr></tbody></table>
 <h2>Fills gần đây</h2>
-<table><thead><tr><th>Thời gian</th><th>Coin</th><th>z</th><th>Disloc (bp)</th><th>Giá khớp</th><th>Qty</th><th>TTF</th><th>Markout@10s</th><th>Markout@60s</th><th>Fee</th><th>Maker</th></tr></thead><tbody id="fills"><tr><td colspan="11" class="d" style="text-align:center">chưa có fill</td></tr></tbody></table>
+<table><thead><tr><th>Thời gian</th><th>Coin</th><th>z</th><th>Disloc</th><th>Giá khớp</th><th>Lat</th><th>TTF</th><th>Hold</th><th>Net bp</th><th>Net $</th><th>Hedged bp</th><th>MO@10s</th><th>MO@60s</th><th>Fee</th><th>Exit</th><th>Maker</th></tr></thead><tbody id="fills"><tr><td colspan="16" class="d" style="text-align:center">chưa có fill</td></tr></tbody></table>
+<h2>Vị thế đang mở</h2>
+<table><thead><tr><th>Coin</th><th>Giá vào</th><th>Disloc lúc vào</th><th>Disloc hiện tại</th><th>Đã giữ</th><th>Order ID</th></tr></thead><tbody id="pos"><tr><td colspan="6" class="d" style="text-align:center">không có vị thế</td></tr></tbody></table>
 <div class="err" id="err"></div>
-</main><footer>1 process · 1 port · Phase 0.5 perp-only · giá qua WebSocket (MEXC spot pb + Binance perp), không poll REST · chỉ vào z≥3 · size $5 · tối đa 3 vị thế · đóng sau 60s. Làm mới 2s.</footer>
+<div class="d" id="quiet"></div>
+</main><footer>1 process · 1 port · <b>Phase 0.5 chỉ đặt lệnh trên Binance USDⓈ-M perp; MEXC không có lệnh nào (hedge spot chỉ ở Phase 2)</b> · giá qua WebSocket, không poll REST · vào khi 2≤z≤6 và disloc≥30bp · size $5 · tối đa 6 vị thế · thoát khi disloc còn 30% hoặc lỗ 25bp hoặc 60s. Làm mới 2s.</footer>
 <script>
 const $=id=>document.getElementById(id);
 const fmt=(x,n=2)=>(x===null||x===undefined||isNaN(x))?'—':Number(x).toFixed(n);
 const ttf=ms=>ms?(ms/1000).toFixed(1)+'s':'—';
 const age=ms=>(ms===null||ms===undefined||ms<0)?'—':(ms<1000?ms+'ms':(ms/1000).toFixed(1)+'s');
-const mcell=(mid,a)=>(mid?fmt(mid,6):'—')+'<div class="d" style="font-size:10px">'+age(a)+'</div>';
+const mcell=(mid,a,sp)=>(mid?fmt(mid,6):'—')+'<div class="d" style="font-size:10px">'+age(a)+(sp===undefined?'':' · '+fmt(sp,1)+'bp')+'</div>';
 function card(k,v,cls){return '<div class="card"><div class="k">'+k+'</div><div class="v '+(cls||'')+'">'+v+'</div></div>'}
 async function tick(){try{
 const d=await(await fetch('/api/summary',{cache:'no-store'})).json();const o=d.overview,f=d.feed||{};
-$('sub').textContent=o.symbols+' coin · uptime '+Math.floor(o.uptime_s/60)+'m';
+$('sub').textContent=o.symbols+' coin · uptime '+Math.floor(o.uptime_s/60)+'m · lũy kế '+o.lifetime_fills+' fill · TB '+fmt(o.lifetime_avg_net_bp)+' bp · '+fmt(o.lifetime_net_usdt,3)+' USDT';
 $('cards').innerHTML=[
  card('z trong khoảng',o.z_in_zone,o.z_in_zone>0?'ok':''),
  card('Attempts',o.attempts),
@@ -43,7 +46,8 @@ $('cards').innerHTML=[
  card('Fill rate',fmt(o.fill_rate,1)+'%'),
  card('Active',o.active,o.active>0?'w':''),
  card('Markout TB@10s',fmt(o.avg_markout10),o.avg_markout10>=0?'ok':'bad'),
- card('Markout TB@60s',fmt(o.avg_markout60),o.avg_markout60>=0?'ok':'bad')
+ card('Markout TB@60s',fmt(o.avg_markout60),o.avg_markout60>=0?'ok':'bad'),
+ card('Net TB',fmt(o.avg_net_bp)+' bp',o.avg_net_bp>=0?'ok':'bad')
 ].join('');
 const g=o.gate||{};
 $('gate').textContent='Gate: '+fmt(g.min_z,1)+' ≤ z ≤ '+fmt(g.max_z,1)+' · disloc ≥ '+fmt(g.min_disloc_bp,0)+'bp · cooldown '+Math.round((g.cooldown_s||0)/60)+'m · tối đa '+g.max_active+' vị thế';
@@ -56,10 +60,14 @@ $('syms').innerHTML=(d.symbols||[]).map(s=>{
  const inZ=s.z>=g.min_z&&s.z<=g.max_z;
  const zc=inZ?'ok':(s.z>0?'w':'');
  const status=s.active?'<span class="b">ACTIVE</span>':(inZ?(s.disloc_bp>=g.min_disloc_bp?'<span class="ok">ZONE</span>':'<span class="w">Z·LOWbp</span>'):'<span class="d">WAIT</span>');
- return '<tr><td>'+s.symbol+'</td><td class="'+zc+'">'+fmt(s.z)+'</td><td class="d">'+age(Date.now()-s.z_ms)+'</td><td>'+mcell(s.spot_mid,s.spot_age_ms)+'</td><td>'+mcell(s.perp_mid,s.perp_age_ms)+'</td><td>'+fmt(s.basis_bp)+'</td><td class="'+(s.disloc_bp>=0?'ok':'bad')+'">'+fmt(s.disloc_bp)+'</td><td class="d">'+(s.in_zone||0)+'</td><td>'+s.attempts+'</td><td>'+s.fills+'</td><td class="'+(s.markout10>=0?'ok':'bad')+'">'+fmt(s.markout10)+'</td><td class="'+(s.markout60>=0?'ok':'bad')+'">'+fmt(s.markout60)+'</td><td>'+ttf(s.ttf_ms)+'</td><td>'+status+'</td></tr>'
+ return '<tr><td>'+s.symbol+'</td><td class="'+zc+'">'+fmt(s.z)+'</td><td class="d">'+age(Date.now()-s.z_ms)+'</td><td>'+mcell(s.spot_mid,s.spot_age_ms,s.spot_spread_bp)+'</td><td>'+mcell(s.perp_mid,s.perp_age_ms,s.perp_spread_bp)+'</td><td>'+fmt(s.basis_bp)+'</td><td class="'+(s.disloc_bp>=0?'ok':'bad')+'">'+fmt(s.disloc_bp)+'</td><td class="d">'+(s.in_zone||0)+'</td><td>'+s.attempts+'</td><td>'+s.fills+'</td><td class="'+(s.markout10>=0?'ok':'bad')+'">'+fmt(s.markout10)+'</td><td class="'+(s.markout60>=0?'ok':'bad')+'">'+fmt(s.markout60)+'</td><td>'+ttf(s.ttf_ms)+'</td><td>'+status+'</td></tr>'
 }).join('')||'<tr><td colspan="14" class="d">—</td></tr>';
-$('fills').innerHTML=(d.fills||[]).map(f=>'<tr><td>'+new Date(f.time).toLocaleTimeString('vi-VN')+'</td><td>'+f.symbol+'</td><td>'+fmt(f.z)+'</td><td>'+fmt(f.disloc_bp)+'</td><td>'+f.p_fill+'</td><td>'+f.qty+'</td><td>'+ttf(f.ttf_ms)+'</td><td class="'+(f.markout10>=0?'ok':'bad')+'">'+fmt(f.markout10)+'</td><td class="'+(f.markout60>=0?'ok':'bad')+'">'+fmt(f.markout60)+'</td><td>'+f.fee+'</td><td>'+(f.maker?'✓':'✗')+'</td></tr>').join('')||'<tr><td colspan="11" class="d" style="text-align:center">chưa có fill</td></tr>';
-$('err').textContent=(d.symbols||[]).filter(s=>s.last_error).map(s=>{const m=String(s.last_error);return s.symbol+': '+(m.startsWith(s.symbol+': ')?m.slice(s.symbol.length+2):m)}).join(' | ');
+$('fills').innerHTML=(d.fills||[]).map(f=>'<tr><td>'+new Date(f.time).toLocaleTimeString('vi-VN')+'</td><td>'+f.symbol+'</td><td>'+fmt(f.z)+'</td><td>'+fmt(f.disloc_bp)+'</td><td>'+f.p_fill+'</td><td class="d">'+(f.latency_ms||0)+'ms</td><td>'+ttf(f.ttf_ms)+'</td><td>'+ttf(f.hold_ms)+'</td><td class="'+(f.net_bp>=0?'ok':'bad')+'">'+fmt(f.net_bp)+'</td><td class="'+(f.net_bp>=0?'ok':'bad')+'">'+fmt(f.net_usdt,4)+'</td><td class="'+(f.hedged_gross_bp>=0?'ok':'bad')+'">'+fmt(f.hedged_gross_bp)+'</td><td class="'+(f.markout10>=0?'ok':'bad')+'">'+fmt(f.markout10)+'</td><td class="'+(f.markout60>=0?'ok':'bad')+'">'+fmt(f.markout60)+'</td><td class="d">'+fmt(f.fee,4)+'</td><td class="d">'+(f.exit_reason||'—')+'</td><td>'+(f.maker?'✓':'✗')+'</td></tr>').join('')||'<tr><td colspan="16" class="d" style="text-align:center">chưa có fill</td></tr>';
+$('pos').innerHTML=(d.positions||[]).map(p=>'<tr><td>'+p.symbol+'</td><td>'+p.entry_px+'</td><td>'+fmt(p.entry_disloc_bp)+'</td><td class="'+((p.now_disloc_bp)<=(p.entry_disloc_bp*0.3)?'ok':'w')+'">'+fmt(p.now_disloc_bp)+'</td><td>'+ttf(Date.now()-p.entry_ms)+'</td><td class="d">'+p.order_id+'</td></tr>').join('')||'<tr><td colspan="6" class="d" style="text-align:center">không có vị thế</td></tr>';
+const errs=[],quiet=[];
+(d.symbols||[]).forEach(s=>{ if(!s.last_error) return; const m=String(s.last_error); const line=s.symbol+': '+(m.startsWith(s.symbol+': ')?m.slice(s.symbol.length+2):m); (m.indexOf('stale')>=0?quiet:errs).push(line); });
+$('err').textContent=errs.join(' | ');
+$('quiet').textContent=quiet.length?('Coin im lặng (không vào lệnh): '+quiet.join(' | ')):'';
 }catch(e){$('err').textContent='Lỗi dashboard: '+e}
 $('clock').textContent=new Date().toLocaleTimeString('vi-VN')}
 tick();setInterval(tick,2000);

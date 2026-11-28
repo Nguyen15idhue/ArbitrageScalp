@@ -77,7 +77,15 @@ type ProbeRecord struct {
 	PClose           decimal.Decimal `json:"p_close,omitempty"`
 	CloseCostBP      float64         `json:"close_cost_bp,omitempty"`
 	FeePaid          decimal.Decimal `json:"fee_paid,omitempty"`
+	ExitFeePaid      decimal.Decimal `json:"exit_fee_paid,omitempty"`
 	SlippageCostUSDT decimal.Decimal `json:"slippage_cost_usdt,omitempty"`
+
+	// Execution quality: how fast the runner reacted and how the exit went.
+	SignalToOrderMS int64   `json:"signal_to_order_ms,omitempty"`
+	HoldMS          int64   `json:"hold_ms,omitempty"`
+	ExitReason      string  `json:"exit_reason,omitempty"`
+	NetBP           float64 `json:"net_bp,omitempty"`
+	HedgedGrossBP   float64 `json:"hedged_gross_bp,omitempty"`
 
 	DryRun bool   `json:"dry_run,omitempty"`
 	Note   string `json:"note,omitempty"`

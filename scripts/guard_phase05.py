@@ -145,6 +145,10 @@ def restart() -> None:
     cmd = ["setsid", "-f", "./perpscan",
            "--size", SIZE, "--per-symbol", PER_SYMBOL, "--minutes", MINUTES,
            "--max-active", MAX_ACTIVE, "--cooldown", COOLDOWN,
+           "--max-spot-spread-bp", "25", "--max-perp-spread-bp", "15",
+           "--min-disloc-to-spread", "2",
+           "--target-frac", "0.3", "--stop-bp", "25", "--max-hold", "60s",
+           "--max-zone-minutes", "30",
            "--params", "data/signal_params.json", "--listen", ":8080"]
     for k, v in GATE.items():
         cmd += ["--" + k, v]
@@ -280,7 +284,9 @@ def main() -> None:
             try:
                 fee = float(f.get("fee", "0"))
                 notional = float(f.get("p_fill", "0")) * float(f.get("qty", "0"))
-                if notional > 0 and fee / notional * 10000 > 4:
+                # Expected round trip is maker entry 2 bp + taker exit 5 bp = 7 bp.
+                # Anything above 12 bp means we paid taker on entry (10 bp) or worse.
+                if notional > 0 and fee / notional * 10000 > 12:
                     close_all(f"phí bất thường {f.get('symbol')} {fee}")
             except Exception:  # noqa: BLE001
                 pass

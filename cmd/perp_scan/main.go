@@ -6,9 +6,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	osSignal "os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -20,42 +22,58 @@ import (
 	"github.com/Nguyen15idhue/ArbitrageScalp/internal/journal"
 	"github.com/Nguyen15idhue/ArbitrageScalp/internal/live"
 	"github.com/Nguyen15idhue/ArbitrageScalp/internal/signal"
+	"github.com/Nguyen15idhue/ArbitrageScalp/internal/store"
 	"github.com/shopspring/decimal"
 )
 
 type symStat struct {
-	Symbol     string  `json:"symbol"`
-	Z          float64 `json:"z"`
-	ZMS        int64   `json:"z_ms"`
-	SpotMid    float64 `json:"spot_mid"`
-	PerpMid    float64 `json:"perp_mid"`
-	SpotAgeMS  int64   `json:"spot_age_ms"`
-	PerpAgeMS  int64   `json:"perp_age_ms"`
-	BasisBP    float64 `json:"basis_bp"`
-	DislocBP   float64 `json:"disloc_bp"`
-	Attempts   int     `json:"attempts"`
-	InZone     int     `json:"in_zone"`
-	Fills      int     `json:"fills"`
-	Markout10  float64 `json:"markout10"`
-	Markout60  float64 `json:"markout60"`
-	TTFms      int64   `json:"ttf_ms"`
-	LastError  string  `json:"last_error"`
-	Active     bool    `json:"active"`
-	LastFillMS int64   `json:"last_fill_ms"`
+	Symbol       string  `json:"symbol"`
+	Z            float64 `json:"z"`
+	ZMS          int64   `json:"z_ms"`
+	SpotMid      float64 `json:"spot_mid"`
+	PerpMid      float64 `json:"perp_mid"`
+	SpotAgeMS    int64   `json:"spot_age_ms"`
+	PerpAgeMS    int64   `json:"perp_age_ms"`
+	SpotSprdBp   float64 `json:"spot_spread_bp"`
+	PerpSprdBp   float64 `json:"perp_spread_bp"`
+	BasisBP      float64 `json:"basis_bp"`
+	DislocBP     float64 `json:"disloc_bp"`
+	Attempts     int     `json:"attempts"`
+	InZone       int     `json:"in_zone"`
+	ZoneMS       int64   `json:"zone_ms"`
+	Fills        int     `json:"fills"`
+	Markout10    float64 `json:"markout10"`
+	Markout60    float64 `json:"markout60"`
+	TTFms        int64   `json:"ttf_ms"`
+	LastError    string  `json:"last_error"`
+	Active       bool    `json:"active"`
+	LastFillMS   int64   `json:"last_fill_ms"`
+	EntryPx      string  `json:"entry_px"`
+	EntryMS      int64   `json:"entry_ms"`
+	EntryDisloc  float64 `json:"entry_disloc_bp"`
+	EntryOrderID int64   `json:"entry_order_id"`
 }
 
 type fillRow struct {
-	Time      int64   `json:"time"`
-	Symbol    string  `json:"symbol"`
-	Z         float64 `json:"z"`
-	PFill     string  `json:"p_fill"`
-	DislocBP  float64 `json:"disloc_bp"`
-	Qty       string  `json:"qty"`
-	TTFms     int64   `json:"ttf_ms"`
-	Markout10 float64 `json:"markout10"`
-	Markout60 float64 `json:"markout60"`
-	Fee       string  `json:"fee"`
-	Maker     bool    `json:"maker"`
+	Time          int64   `json:"time"`
+	Symbol        string  `json:"symbol"`
+	Z             float64 `json:"z"`
+	PFill         string  `json:"p_fill"`
+	DislocBP      float64 `json:"disloc_bp"`
+	Qty           string  `json:"qty"`
+	TTFms         int64   `json:"ttf_ms"`
+	Markout10     float64 `json:"markout10"`
+	Markout60     float64 `json:"markout60"`
+	Fee           string  `json:"fee"`
+	Maker         bool    `json:"maker"`
+	LatencyMS     int64   `json:"latency_ms"`
+	HoldMS        int64   `json:"hold_ms"`
+	ExitReason    string  `json:"exit_reason"`
+	NetBP         float64 `json:"net_bp"`
+	NetUSDT       string  `json:"net_usdt"`
+	HedgedGrossBP float64 `json:"hedged_gross_bp"`
+	OrderID       int64   `json:"order_id"`
+	CloseOrdID    int64   `json:"close_order_id"`
 }
 
 type stats struct {
@@ -65,6 +83,15 @@ type stats struct {
 	fills []fillRow
 	hub   *live.Hub
 	gate  gateCfg
+	db    *store.Store
+	lifetime
+}
+
+// lifetime holds totals across runs, seeded from SQLite at startup.
+type lifetime struct {
+	Fills   int     `json:"lifetime_fills"`
+	AvgNet  float64 `json:"lifetime_avg_net_bp"`
+	SumUSDT float64 `json:"lifetime_net_usdt"`
 }
 
 // gateCfg is the entry condition. It is passed around instead of a long
@@ -79,6 +106,14 @@ type gateCfg struct {
 	Size        decimal.Decimal
 	KillFile    string
 	QuietMS     int64
+	// Execution controls.
+	MaxSpotSpreadBP   float64
+	MaxPerpSpreadBP   float64
+	TargetFrac        float64
+	StopBP            float64
+	MaxHold           time.Duration
+	MaxZoneMinutes    float64
+	MinDislocToSpread float64
 }
 
 func newStats(symbols []string, hub *live.Hub, gate gateCfg) *stats {
@@ -96,6 +131,8 @@ func (s *stats) quote(sym string, z float64, spot, perp live.Quote, dislocBP flo
 		v.ZMS = time.Now().UnixMilli()
 		v.SpotMid, _ = spot.Mid().Float64()
 		v.PerpMid, _ = perp.Mid().Float64()
+		v.SpotSprdBp = spot.SpreadBP()
+		v.PerpSprdBp = perp.SpreadBP()
 		v.BasisBP = signal.BasisBP(spot, perp)
 		v.DislocBP = dislocBP
 		v.LastError = ""
@@ -111,6 +148,18 @@ func (s *stats) attempt(sym string) {
 	s.mu.Unlock()
 }
 
+func (s *stats) zone(sym string, startMS int64) {
+	s.mu.Lock()
+	if v := s.syms[sym]; v != nil {
+		if startMS > 0 {
+			v.ZoneMS = time.Now().UnixMilli() - startMS
+		} else {
+			v.ZoneMS = 0
+		}
+	}
+	s.mu.Unlock()
+}
+
 func (s *stats) inZone(sym string) {
 	s.mu.Lock()
 	if v := s.syms[sym]; v != nil {
@@ -119,10 +168,25 @@ func (s *stats) inZone(sym string) {
 	s.mu.Unlock()
 }
 
-func (s *stats) active(sym string, on bool) {
+func (s *stats) activeOn(sym string, entry decimal.Decimal, tOpenMS int64, dislocBP float64, orderID int64) {
 	s.mu.Lock()
 	if v := s.syms[sym]; v != nil {
-		v.Active = on
+		v.Active = true
+		v.EntryPx = entry.String()
+		v.EntryMS = tOpenMS
+		v.EntryDisloc = dislocBP
+		v.EntryOrderID = orderID
+	}
+	s.mu.Unlock()
+}
+
+func (s *stats) activeOff(sym string) {
+	s.mu.Lock()
+	if v := s.syms[sym]; v != nil {
+		v.Active = false
+		v.EntryPx = ""
+		v.EntryMS = 0
+		v.EntryOrderID = 0
 	}
 	s.mu.Unlock()
 }
@@ -158,7 +222,7 @@ func (s *stats) snapshot() map[string]any {
 	syms := make([]symStat, 0, len(s.syms))
 	nowMS := time.Now().UnixMilli()
 	var attempts, fills, active, inZone int
-	var sum10, sum60 float64
+	var sum10, sum60, sumNet float64
 	for _, v := range s.syms {
 		if q, ok := s.hub.Spot(v.Symbol); ok {
 			v.SpotAgeMS = q.AgeMS(nowMS)
@@ -183,6 +247,7 @@ func (s *stats) snapshot() map[string]any {
 	for _, f := range s.fills {
 		sum10 += f.Markout10
 		sum60 += f.Markout60
+		sumNet += f.NetBP
 	}
 	sort.Slice(syms, func(i, j int) bool {
 		if syms[i].Z == syms[j].Z {
@@ -196,24 +261,50 @@ func (s *stats) snapshot() map[string]any {
 	if attempts > 0 {
 		fillRate = float64(fills) / float64(attempts) * 100
 	}
-	avg10, avg60 := 0.0, 0.0
+	avg10, avg60, avgNet := 0.0, 0.0, 0.0
 	if len(s.fills) > 0 {
 		avg10, avg60 = sum10/float64(len(s.fills)), sum60/float64(len(s.fills))
+		avgNet = sumNet / float64(len(s.fills))
 	}
 	return map[string]any{
 		"overview": map[string]any{
 			"symbols": len(s.syms), "z_in_zone": inZone, "attempts": attempts, "fills": fills,
-			"fill_rate": fillRate, "active": active, "avg_markout10": avg10, "avg_markout60": avg60,
-			"uptime_s": int(time.Since(s.start).Seconds()),
+			"fill_rate": fillRate, "active": active, "avg_markout10": avg10, "avg_markout60": avg60, "avg_net_bp": avgNet,
+			"uptime_s":       int(time.Since(s.start).Seconds()),
+			"lifetime_fills": s.Fills, "lifetime_avg_net_bp": s.AvgNet, "lifetime_net_usdt": s.SumUSDT,
 			"gate": map[string]any{
 				"min_z": s.gate.MinZ, "max_z": s.gate.MaxZ, "min_disloc_bp": s.gate.MinDislocBP,
 				"cooldown_s": int(s.gate.Cooldown.Seconds()), "max_active": s.gate.MaxActive,
+				"min_disloc_to_spread": s.gate.MinDislocToSpread,
 			},
 		},
-		"feed":    s.hub.Health(time.Now().UnixMilli()),
-		"symbols": syms,
-		"fills":   fl,
+		"feed":      s.hub.Health(time.Now().UnixMilli()),
+		"positions": openPositions(syms),
+		"symbols":   syms,
+		"fills":     fl,
 	}
+}
+
+type posRow struct {
+	Symbol    string  `json:"symbol"`
+	EntryPx   string  `json:"entry_px"`
+	EntryMS   int64   `json:"entry_ms"`
+	DislocBP  float64 `json:"entry_disloc_bp"`
+	NowDisloc float64 `json:"now_disloc_bp"`
+	OrderID   int64   `json:"order_id"`
+}
+
+func openPositions(syms []symStat) []posRow {
+	var out []posRow
+	for _, s := range syms {
+		if s.Active && s.EntryMS > 0 {
+			out = append(out, posRow{
+				Symbol: s.Symbol, EntryPx: s.EntryPx, EntryMS: s.EntryMS,
+				DislocBP: s.EntryDisloc, NowDisloc: s.DislocBP, OrderID: s.EntryOrderID,
+			})
+		}
+	}
+	return out
 }
 
 func main() {
@@ -231,6 +322,13 @@ func main() {
 	maxSpotAge := flag.Int64("max-spot-age-ms", 2000, "tuổi tối đa của quote spot MEXC trước khi bỏ qua")
 	maxPerpAge := flag.Int64("max-perp-age-ms", 5000, "tuổi tối đa của quote perp Binance trước khi bỏ qua")
 	quietMS := flag.Int64("quiet-report-ms", 10000, "chỉ báo lỗi stale khi vượt ngưỡng này (im lặng với coin yên ắng)")
+	maxSpotSpread := flag.Float64("max-spot-spread-bp", 25, "spread spot tối đa lúc vào lệnh (bp)")
+	maxPerpSpread := flag.Float64("max-perp-spread-bp", 15, "spread perp tối đa lúc vào lệnh (bp)")
+	targetFrac := flag.Float64("target-frac", 0.3, "chốt lời khi disloc giảm còn bao nhiêu phần so với lúc vào")
+	stopBP := flag.Float64("stop-bp", 25, "cắt lỗ khi disloc tăng thêm bao nhiêu bp")
+	maxHold := flag.Duration("max-hold", 60*time.Second, "giữ tối đa")
+	maxZone := flag.Float64("max-zone-minutes", 30, "nếu coin nằm trong gate liên tục quá lâu thì coi là regime break, không vào nữa")
+	minDislocToSpread := flag.Float64("min-disloc-to-spread", 2.0, "disloc phải >= bao nhiêu lần spot spread (0 = tắt)")
 	flag.Parse()
 
 	cfg, err := config.Load(".env")
@@ -318,12 +416,31 @@ func main() {
 	}
 	defer run.Close()
 
+	dbPath := filepath.Join(cfg.DataDir, "phase05.db")
+	db, dbErr := store.Open(dbPath)
+	if dbErr != nil {
+		fmt.Println("CẢNH BÁO: không mở được SQLite, chỉ chạy trong RAM:", dbErr)
+	} else {
+		defer db.Close()
+	}
+
 	gate := gateCfg{
 		MinZ: *minZ, MaxZ: *maxZ, MinDislocBP: *minDisloc,
 		Cooldown: *cooldown, PerSymbol: *perSym, MaxActive: *maxActive,
 		Size: sz, KillFile: cfg.KillFile, QuietMS: *quietMS,
+		MaxSpotSpreadBP: *maxSpotSpread, MaxPerpSpreadBP: *maxPerpSpread,
+		TargetFrac: *targetFrac, StopBP: *stopBP, MaxHold: *maxHold,
+		MaxZoneMinutes:    *maxZone,
+		MinDislocToSpread: *minDislocToSpread,
 	}
 	st := newStats(symbols, hub, gate)
+	if db != nil {
+		st.db = db
+		st.seedFromStore(200)
+		if err := db.StartRun(run.ID, time.Now().UnixMilli(), cfg.Mode, pf.GeneratedMS, len(symbols)); err != nil {
+			fmt.Println("store run:", err)
+		}
+	}
 	sem := make(chan struct{}, *maxActive)
 
 	go serveDashboard(ctx, *listen, st)
@@ -336,7 +453,8 @@ func main() {
 
 	for _, sym := range symbols {
 		p := pf.Symbols[sym]
-		go worker(ctx, btc, run, st, sem, info[sym], signal.NewLive(p, hub, *maxSpotAge, *maxPerpAge), sym, gate)
+		ticks := hub.Subscribe(sym)
+		go worker(ctx, btc, run, st, sem, info[sym], signal.NewLive(p, hub, *maxSpotAge, *maxPerpAge), sym, gate, ticks)
 	}
 	<-ctx.Done()
 	fmt.Println("Kết thúc.")
@@ -434,7 +552,7 @@ func waitFeed(ctx context.Context, symbols []string, hub *live.Hub, timeout time
 }
 
 func worker(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st *stats, sem chan struct{},
-	si *binance.SymbolInfo, sig *signal.Live, sym string, g gateCfg) {
+	si *binance.SymbolInfo, sig *signal.Live, sym string, g gateCfg, ticks <-chan struct{}) {
 
 	if si == nil {
 		st.error(sym, "không có exchangeInfo")
@@ -457,34 +575,82 @@ func worker(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st 
 	_ = btc.SetLeverage(ctx, sym, 1)
 
 	fills := 0
-	var lastAttemptMS int64
+	var lastAttemptMS, lastEvalMS, zoneStart, lastInMS, staleSinceMS int64
 	for ctx.Err() == nil && fills < g.PerSymbol {
 		if fileExists(g.KillFile) {
 			st.error(sym, "file STOP tồn tại — dừng")
 			return
 		}
+		// Wake on every book update so a 100-200ms spike is seen while it is
+		// still there. The 500ms timer is only a heartbeat for stale detection.
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+		case <-time.After(500 * time.Millisecond):
+		}
 		now := time.Now()
+		// Cap evaluation rate so one very busy book cannot monopolise the CPU.
+		if now.UnixMilli()-lastEvalMS < 5 {
+			continue
+		}
+		lastEvalMS = now.UnixMilli()
+
 		z, disloc, spot, perp, err := sig.Evaluate(now.UnixMilli())
 		if err != nil {
 			// A thin perp book can legitimately go quiet for a few seconds; that
 			// is not an error worth showing. Only a long silence is.
 			var stale *signal.StaleError
-			if errors.As(err, &stale) && stale.AgeMS < g.QuietMS {
-				sleep(ctx, time.Second)
-				continue
+			if errors.As(err, &stale) {
+				if staleSinceMS == 0 {
+					staleSinceMS = now.UnixMilli()
+				}
+				if now.UnixMilli()-staleSinceMS > 10*60*1000 {
+					st.error(sym, "giá perp stale quá 10 phút — bỏ coin này")
+					return
+				}
+				if stale.AgeMS < g.QuietMS {
+					continue
+				}
 			}
 			st.error(sym, err.Error())
-			sleep(ctx, time.Second)
 			continue
 		}
+		staleSinceMS = 0
 		st.quote(sym, z, spot, perp, disloc)
-		if z < g.MinZ || z > g.MaxZ {
-			sleep(ctx, time.Second)
+		inBand := z >= g.MinZ && z <= g.MaxZ
+		if inBand {
+			if zoneStart == 0 {
+				zoneStart = now.UnixMilli()
+			}
+			lastInMS = now.UnixMilli()
+		} else if zoneStart != 0 && now.UnixMilli()-lastInMS > 60_000 {
+			// Left the band for a full minute: the next entry starts a new episode.
+			zoneStart = 0
+		}
+		st.zone(sym, zoneStart)
+		if !inBand {
+			continue
+		}
+		// A dislocation that has been sitting in the band for tens of minutes is
+		// not a spike, it is a new level the rolling median has not absorbed yet.
+		if g.MaxZoneMinutes > 0 && zoneStart > 0 &&
+			float64(now.UnixMilli()-zoneStart) > g.MaxZoneMinutes*60000 {
+			st.error(sym, "disloc kéo dài — nghi regime break, tạm dừng coin này")
 			continue
 		}
 		st.inZone(sym)
 		if disloc < g.MinDislocBP || now.UnixMilli()-lastAttemptMS < g.Cooldown.Milliseconds() {
-			sleep(ctx, time.Second)
+			continue
+		}
+		// Signal-to-noise: a wide spot book makes the mid — and therefore the
+		// basis — wobble by roughly half the spread, so demand that the
+		// dislocation be several times bigger than that noise.
+		spotSpread := spot.SpreadBP()
+		if spotSpread > g.MaxSpotSpreadBP || perp.SpreadBP() > g.MaxPerpSpreadBP {
+			continue
+		}
+		if g.MinDislocToSpread > 0 && disloc < g.MinDislocToSpread*spotSpread {
 			continue
 		}
 		select {
@@ -493,20 +659,18 @@ func worker(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st 
 			return
 		}
 		lastAttemptMS = time.Now().UnixMilli()
-		if !tryProbe(ctx, btc, run, st, si, sig, sym, g.Size, step, tick, minNotional, z, disloc) {
+		if !tryProbe(ctx, btc, run, st, si, sig, sym, g, step, tick, minNotional, z, disloc, ticks) {
 			<-sem
-			sleep(ctx, 2*time.Second)
 			continue
 		}
 		fills++
 		<-sem
-		sleep(ctx, time.Second)
 	}
 }
 
 func tryProbe(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st *stats,
-	si *binance.SymbolInfo, sig *signal.Live, sym string, size, step, tick, minNotional decimal.Decimal,
-	z, disloc float64) bool {
+	si *binance.SymbolInfo, sig *signal.Live, sym string, g gateCfg,
+	step, tick, minNotional decimal.Decimal, z, disloc float64, ticks <-chan struct{}) bool {
 
 	nowMS := time.Now().UnixMilli()
 	spot, perp, err := sig.Snapshot(nowMS)
@@ -514,78 +678,186 @@ func tryProbe(ctx context.Context, btc *binance.TradeClient, run *journal.Run, s
 		st.error(sym, err.Error())
 		return false
 	}
+	// Binance perp bookTicker is edge-triggered: on a thin symbol the last
+	// message can be seconds old. Refresh the book with one REST call (about
+	// 4 ms) and re-validate the gate on the real current price before sending
+	// the order, so we never sell into a book that already moved.
+	if perp.AgeMS(nowMS) > 100 {
+		bk, bkErr := btc.BookTicker(ctx, sym)
+		if bkErr != nil {
+			st.error(sym, "refresh book: "+bkErr.Error())
+			return false
+		}
+		perp = live.Quote{
+			Venue: "binance", Symbol: sym, RecvMS: time.Now().UnixMilli(),
+			Bid: bk.BidPrice, Ask: bk.AskPrice, BidQty: bk.BidQty, AskQty: bk.AskQty,
+		}
+		z, disloc = sig.Score(spot, perp)
+		if z < g.MinZ || z > g.MaxZ || disloc < g.MinDislocBP {
+			return false
+		}
+		if perp.SpreadBP() > g.MaxPerpSpreadBP {
+			return false
+		}
+	}
 	price := floorToTick(perp.Ask, tick)
 	if price.IsZero() {
 		st.error(sym, "ask không hợp lệ")
 		return false
 	}
-	qty := ceilStep(size.Div(price), step)
+	qty := ceilStep(g.Size.Div(price), step)
 	if qty.Mul(price).LessThan(minNotional) {
 		qty = ceilStep(minNotional.Div(price), step)
 	}
 
 	st.attempt(sym)
-	st.active(sym, true)
-	defer st.active(sym, false)
-
 	o, err := btc.PlaceOrder(ctx, binance.OrderRequest{
 		Symbol: sym, Side: "SELL", Type: "LIMIT", TimeInForce: "GTX",
 		Quantity: format(qty, si.QuantityPrecision), Price: format(price, priceDec(si)),
 		NewClientOrderID: fmt.Sprintf("%s-%d", sym, time.Now().UnixMilli()),
 	})
+	tPlace := time.Now().UnixMilli()
+	latencyMS := tPlace - perp.RecvMS
 	if err != nil {
 		st.error(sym, err.Error())
+		st.logAttempt(store.Attempt{RunID: run.ID, Coin: sym, TMS: tPlace, Z: z,
+			DislocBP: disloc, LatencyMS: latencyMS, Result: "reject", Reason: err.Error()})
 		return false
 	}
-	tPlace := time.Now().UnixMilli()
+	st.activeOn(sym, price, tPlace, disloc, o.OrderID)
+	defer st.activeOff(sym)
+
 	fill := waitFill(ctx, btc, sym, o.OrderID, 2*time.Second)
 	if fill == nil || fill.Executed().IsZero() {
 		_, _ = btc.CancelOrder(ctx, sym, o.OrderID)
+		st.logAttempt(store.Attempt{RunID: run.ID, Coin: sym, TMS: tPlace, Z: z,
+			DislocBP: disloc, LatencyMS: latencyMS, Result: "miss", OrderID: o.OrderID})
 		return false
 	}
 	tFill := time.Now().UnixMilli()
 
-	maker := true
-	fee := decimal.Zero
-	if trades, uerr := btc.UserTrades(ctx, sym, o.OrderID, 20); uerr == nil {
-		for _, t := range trades {
-			if !t.Maker {
-				maker = false
-			}
-			fee = fee.Add(t.Commission)
-		}
+	pf, _ := decimal.NewFromString(fill.AvgPrice)
+	if pf.IsZero() {
+		pf = price
 	}
+	notional := pf.Mul(fill.Executed())
+	maker, entryFee := settleFees(ctx, btc, sym, o.OrderID, 2, notional)
+	st.logAttempt(store.Attempt{RunID: run.ID, Coin: sym, TMS: tPlace, Z: z,
+		DislocBP: disloc, LatencyMS: latencyMS, Result: "filled", OrderID: o.OrderID})
 	if !maker {
-		_ = closeMarket(ctx, btc, sym, fill.Executed(), si.QuantityPrecision)
+		_, _ = closeMarket(ctx, btc, sym, fill.Executed(), si.QuantityPrecision)
 		st.error(sym, "ENTRY TAKER — dừng coin này")
 		return false
 	}
 
+	probeID := fmt.Sprintf("%s-%06d", run.ID, st.fillsCount())
+	pos := store.Position{
+		ProbeID: probeID, RunID: run.ID, Coin: sym, TOpenMS: tFill,
+		POpen: pf.String(), Qty: fill.ExecutedQty, Notional: notional.String(),
+		Z: z, DislocBP: disloc, OrderID: o.OrderID, FeeEntry: entryFee.String(),
+		LatencyMS: latencyMS, Maker: maker,
+	}
+	st.openPosition(pos)
+
+	// Hold: close as soon as the dislocation collapses, on a blowout stop, or at
+	// the time cap. Waiting the full window throws away spikes that revert in
+	// a few seconds, which is most of them.
+	entryDisloc := disloc
+	targetBP := math.Max(5, g.TargetFrac*entryDisloc)
+	stopBP := entryDisloc + g.StopBP
+	deadline := tFill + g.MaxHold.Milliseconds()
+	reason := "timeout"
+
 	mid10, mid60 := decimal.Zero, decimal.Zero
 	var basis10, basis60 *float64
-	sleep(ctx, 10*time.Second)
-	if sp, pp, err := sig.Snapshot(time.Now().UnixMilli()); err == nil {
-		mid10 = pp.Mid()
-		v := signal.BasisBP(sp, pp)
-		basis10 = &v
-	}
-	sleep(ctx, 50*time.Second)
-	if sp, pp, err := sig.Snapshot(time.Now().UnixMilli()); err == nil {
-		mid60 = pp.Mid()
-		v := signal.BasisBP(sp, pp)
-		basis60 = &v
+
+hold:
+	for {
+		now := time.Now().UnixMilli()
+		if mid10.IsZero() && now >= tFill+10_000 {
+			if sp, pp, err := sig.Snapshot(now); err == nil {
+				mid10 = pp.Mid()
+				v := signal.BasisBP(sp, pp)
+				basis10 = &v
+			}
+		}
+		if now >= deadline {
+			break hold
+		}
+		select {
+		case <-ctx.Done():
+			reason = "ctx"
+			break hold
+		case <-ticks:
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		_, d, _, _, err := sig.Evaluate(time.Now().UnixMilli())
+		if err != nil {
+			continue
+		}
+		if d <= targetBP {
+			reason = "target"
+			break hold
+		}
+		if d >= stopBP {
+			reason = "stop"
+			break hold
+		}
 	}
 	tClose := time.Now().UnixMilli()
-	closePrice := decimal.Zero
-	if _, cp, cerr := sig.Snapshot(tClose); cerr == nil {
-		closePrice = cp.Bid
-	}
-	closeErr := closeMarket(ctx, btc, sym, fill.Executed(), si.QuantityPrecision)
+
+	closeOrder, closeErr := closeMarket(ctx, btc, sym, fill.Executed(), si.QuantityPrecision)
 	if closeErr != nil {
 		st.error(sym, "close: "+closeErr.Error())
 	}
+	// Use the actual average fill price of the closing order. The bid snapshot
+	// taken before sending it overstates gross by roughly half the spread.
+	closePrice := decimal.Zero
+	closeOrderID := int64(0)
+	if closeOrder != nil {
+		closeOrderID = closeOrder.OrderID
+		closePrice, _ = decimal.NewFromString(closeOrder.AvgPrice)
+		if closePrice.IsZero() {
+			closePrice, _ = decimal.NewFromString(closeOrder.Price)
+		}
+	}
+	if closePrice.IsZero() {
+		if _, cp, cerr := sig.Snapshot(time.Now().UnixMilli()); cerr == nil {
+			closePrice = cp.Bid
+		}
+	}
 
-	pf, _ := decimal.NewFromString(fill.AvgPrice)
+	// Settle the exit fee the same way as the entry: Binance indexes trades with
+	// a short lag, so querying once right after the fill returns nothing.
+	exitFee := decimal.Zero
+	if closeOrderID != 0 {
+		closeNotional := closePrice.Mul(fill.Executed())
+		_, exitFee = settleFees(ctx, btc, sym, closeOrderID, 5, closeNotional)
+	}
+
+	// Keep the fixed-horizon marks for the study even though we are already
+	// flat: markout does not need an open position.
+	if mid10.IsZero() {
+		if waitUntil(ctx, tFill+10_000) {
+			if sp, pp, err := sig.Snapshot(time.Now().UnixMilli()); err == nil {
+				mid10 = pp.Mid()
+				v := signal.BasisBP(sp, pp)
+				basis10 = &v
+			}
+		}
+	}
+	if mid60.IsZero() {
+		if waitUntil(ctx, tFill+60_000) {
+			if sp, pp, err := sig.Snapshot(time.Now().UnixMilli()); err == nil {
+				mid60 = pp.Mid()
+				v := signal.BasisBP(sp, pp)
+				basis60 = &v
+			}
+		}
+	}
+
+	pf, _ = decimal.NewFromString(fill.AvgPrice)
 	if pf.IsZero() {
 		pf = price
 	}
@@ -601,25 +873,86 @@ func tryProbe(ctx context.Context, btc *binance.TradeClient, run *journal.Run, s
 			mo60 = (pfF - m60) / pfF * 10000
 		}
 	}
+
+	pcF, _ := closePrice.Float64()
+	grossBP := 0.0
+	if pfF > 0 && pcF > 0 {
+		grossBP = (pfF - pcF) / pfF * 10000
+	}
+	feeTotal := entryFee.Add(exitFee)
+	notionalF, _ := notional.Float64()
+	feeBP := 0.0
+	if notionalF > 0 {
+		ff, _ := feeTotal.Float64()
+		feeBP = ff / notionalF * 10000
+	}
+	netBP := grossBP - feeBP
+	netUSDT := notional.Mul(decimal.NewFromFloat(netBP)).Div(decimal.NewFromInt(10000))
+
+	// What the paired strategy would have earned: basis convergence, in bp.
+	// Selling perp rich and buying spot cheap pays (basis_t0 - basis_exit),
+	// which is what the spot hedge locks in. The perp-only PnL above is a
+	// different number because it still carries market beta.
+	var basisClose float64
+	if sp, pp, cerr := sig.Snapshot(tClose); cerr == nil {
+		basisClose = signal.BasisBP(sp, pp)
+	}
+	hedgedGrossBP := signal.BasisBP(spot, perp) - basisClose
+
 	t0mid := perp.Mid()
 	b0 := signal.BasisBP(spot, perp)
 	rec := journal.ProbeRecord{
-		ProbeID: fmt.Sprintf("%s-%06d", run.ID, st.fillsCount()), Coin: sym, Venue: "Binance",
+		ProbeID: probeID, Coin: sym, Venue: "Binance",
 		Side: "SELL", Mode: "perp-scan", TSignal: tPlace, Z: z,
-		TPlace: tPlace, PLimit: price, Size: size,
+		TPlace: tPlace, PLimit: price, Size: g.Size,
 		TFill: tFill, PFill: pf, QtyFill: fill.Executed(), MidT0: &t0mid,
 		PerpBidT0: perp.Bid, PerpAskT0: perp.Ask, PerpMidT0: t0mid, BasisT0BP: b0, DislocT0BP: disloc,
 		MidT10s: &mid10, MidT60s: &mid60,
 		PerpMidT10s: &mid10, BasisT10sBP: basis10,
 		PerpMidT60s: &mid60, BasisT60sBP: basis60,
-		TClose: tClose, PClose: closePrice, FeePaid: fee,
-		BookAtPlace: journal.BookSnapshot{Bid: spot.Bid, Ask: perp.Ask, Mid: t0mid},
+		TClose: tClose, PClose: closePrice, FeePaid: entryFee, ExitFeePaid: exitFee,
+		SignalToOrderMS: latencyMS, HoldMS: tClose - tFill, ExitReason: reason, NetBP: netBP,
+		HedgedGrossBP: hedgedGrossBP,
+		BookAtPlace:   journal.BookSnapshot{Bid: spot.Bid, Ask: perp.Ask, Mid: t0mid},
 	}
 	_ = run.AppendProbe(rec)
+
+	pos.TCloseMS = tClose
+	pos.PClose = closePrice.String()
+	pos.CloseOrder = closeOrderID
+	pos.FeeEntry = entryFee.String()
+	pos.FeeExit = exitFee.String()
+	pos.NetBP = netBP
+	pos.HedgedGrossBP = hedgedGrossBP
+	pos.NetUSDT = netUSDT.String()
+	pos.Markout10 = mo10
+	pos.Markout60 = mo60
+	pos.TTFms = tFill - tPlace
+	pos.HoldMS = tClose - tFill
+	pos.ExitReason = reason
+	st.closePosition(pos)
+
 	st.fill(sym, fillRow{Time: tFill, Symbol: sym, Z: z, DislocBP: disloc, PFill: pf.String(),
 		Qty: fill.ExecutedQty, TTFms: tFill - tPlace, Markout10: mo10, Markout60: mo60,
-		Fee: fee.String(), Maker: maker})
+		Fee: feeTotal.String(), Maker: maker, LatencyMS: latencyMS,
+		HoldMS: tClose - tFill, ExitReason: reason, NetBP: netBP, NetUSDT: netUSDT.String(), HedgedGrossBP: hedgedGrossBP,
+		OrderID: o.OrderID, CloseOrdID: closeOrderID})
 	return true
+}
+
+// waitUntil sleeps until targetMS and reports whether it got there before ctx
+// was cancelled.
+func waitUntil(ctx context.Context, targetMS int64) bool {
+	d := time.Until(time.UnixMilli(targetMS))
+	if d <= 0 {
+		return true
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
 }
 
 // basisBP returns the spot/perp basis in basis points.
@@ -637,10 +970,72 @@ func (s *stats) fillsCount() int {
 	return len(s.fills)
 }
 
+// logAttempt persists one order attempt (filled, missed or rejected).
+func (s *stats) logAttempt(a store.Attempt) {
+	if s.db == nil {
+		return
+	}
+	if err := s.db.AddAttempt(a); err != nil {
+		fmt.Println("store attempt:", err)
+	}
+}
+
+func (s *stats) openPosition(p store.Position) {
+	if s.db == nil {
+		return
+	}
+	if err := s.db.OpenPosition(p); err != nil {
+		fmt.Println("store open position:", err)
+	}
+}
+
+func (s *stats) closePosition(p store.Position) {
+	if s.db == nil {
+		return
+	}
+	if err := s.db.ClosePosition(p); err != nil {
+		fmt.Println("store close position:", err)
+	}
+	n, avg, sum, err := s.db.Totals()
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.Fills, s.AvgNet, s.SumUSDT = n, avg, sum
+	s.mu.Unlock()
+}
+
+// seedFromStore loads recent closed round trips so a restart does not wipe the
+// dashboard (and so the guard keeps its markout history).
+func (s *stats) seedFromStore(limit int) {
+	if s.db == nil {
+		return
+	}
+	rows, err := s.db.RecentClosed(limit)
+	if err != nil {
+		fmt.Println("store seed:", err)
+		return
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		p := rows[i]
+		s.fills = append(s.fills, fillRow{
+			Time: p.TCloseMS, Symbol: p.Coin, Z: p.Z, DislocBP: p.DislocBP,
+			PFill: p.POpen, Qty: p.Qty, TTFms: p.TTFms,
+			Markout10: p.Markout10, Markout60: p.Markout60,
+			Fee: p.FeeEntry + p.FeeExit, Maker: p.Maker,
+			LatencyMS: p.LatencyMS, HoldMS: p.HoldMS, ExitReason: p.ExitReason,
+			NetBP: p.NetBP, NetUSDT: p.NetUSDT, OrderID: p.OrderID, CloseOrdID: p.CloseOrder,
+		})
+	}
+	if n, avg, sum, err := s.db.Totals(); err == nil {
+		s.Fills, s.AvgNet, s.SumUSDT = n, avg, sum
+	}
+}
+
 func waitFill(ctx context.Context, c *binance.TradeClient, sym string, id int64, d time.Duration) *binance.TradeOrder {
 	deadline := time.Now().Add(d)
 	for time.Now().Before(deadline) {
-		sleep(ctx, 100*time.Millisecond)
+		sleep(ctx, 50*time.Millisecond)
 		o, err := c.GetOrder(ctx, sym, id)
 		if err == nil && (o.Executed().GreaterThan(decimal.Zero) || strings.EqualFold(o.Status, "FILLED")) {
 			return o
@@ -649,16 +1044,44 @@ func waitFill(ctx context.Context, c *binance.TradeClient, sym string, id int64,
 	return nil
 }
 
-func closeMarket(ctx context.Context, c *binance.TradeClient, sym string, qty decimal.Decimal, qtyPrec int) error {
+// settleFees reads the commission actually charged for one order. Binance
+// indexes trades with a short lag, so a single query right after the fill often
+// returns nothing; retry briefly, then fall back to the theoretical rate so the
+// PnL is never silently reported without fees.
+func settleFees(ctx context.Context, c *binance.TradeClient, sym string, orderID int64,
+	fallbackBP float64, notional decimal.Decimal) (maker bool, fee decimal.Decimal) {
+	maker = true
+	for i := 0; i < 5; i++ {
+		trades, err := c.UserTrades(ctx, sym, orderID, 30)
+		if err == nil && len(trades) > 0 {
+			for _, t := range trades {
+				if !t.Maker {
+					maker = false
+				}
+				fee = fee.Add(t.Commission)
+			}
+			if fee.IsPositive() {
+				return maker, fee
+			}
+		}
+		sleep(ctx, 150*time.Millisecond)
+	}
+	return maker, notional.Mul(decimal.NewFromFloat(fallbackBP)).Div(decimal.NewFromInt(10000))
+}
+
+func closeMarket(ctx context.Context, c *binance.TradeClient, sym string, qty decimal.Decimal, qtyPrec int) (*binance.TradeOrder, error) {
 	o, err := c.PlaceOrder(ctx, binance.OrderRequest{
 		Symbol: sym, Side: "BUY", Type: "MARKET", Quantity: format(qty, qtyPrec), ReduceOnly: true,
 		NewClientOrderID: fmt.Sprintf("close-%s-%d", sym, time.Now().UnixMilli()),
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_ = waitFill(ctx, c, sym, o.OrderID, 3*time.Second)
-	return nil
+	filled := waitFill(ctx, c, sym, o.OrderID, 3*time.Second)
+	if filled == nil {
+		return o, fmt.Errorf("lệnh đóng không khớp trong 3s (orderId=%d)", o.OrderID)
+	}
+	return filled, nil
 }
 
 func ceilStep(v, step decimal.Decimal) decimal.Decimal {

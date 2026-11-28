@@ -147,7 +147,7 @@ func main() {
 	for _, p := range passing {
 		total += p.OppsPerDay
 	}
-	fmt.Printf("\nChọn %d/%d coin | tổng %.0f phút thoả gate/ngày (~%.1f cơ hội/giờ) → %s\n",
+	fmt.Printf("\nChọn %d/%d coin | tổng %.0f phút-coin thoả gate/ngày (%.1f giờ-coin/ngày) → %s\n",
 		len(passing), len(symbols), total, total/60, *out)
 	if len(rejected) > 0 {
 		fmt.Printf("Bị loại: %d coin (xem trường rejected trong file)\n", len(rejected))

@@ -53,6 +53,7 @@ type Hub struct {
 	mu    sync.RWMutex
 	spot  map[string]Quote
 	perp  map[string]Quote
+	subs  map[string]chan struct{}
 	sUpd  uint64
 	pUpd  uint64
 	sLast int64
@@ -60,7 +61,35 @@ type Hub struct {
 }
 
 func NewHub() *Hub {
-	return &Hub{spot: map[string]Quote{}, perp: map[string]Quote{}}
+	return &Hub{
+		spot: map[string]Quote{},
+		perp: map[string]Quote{},
+		subs: map[string]chan struct{}{},
+	}
+}
+
+// Subscribe returns a coalescing wake-up channel for one symbol: a send happens
+// at most once per pending notification, so a slow consumer never blocks the
+// feed and never builds a backlog.
+func (h *Hub) Subscribe(symbol string) <-chan struct{} {
+	ch := make(chan struct{}, 1)
+	h.mu.Lock()
+	h.subs[symbol] = ch
+	h.mu.Unlock()
+	return ch
+}
+
+func (h *Hub) notify(symbol string) {
+	h.mu.RLock()
+	ch, ok := h.subs[symbol]
+	h.mu.RUnlock()
+	if !ok {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
 }
 
 func (h *Hub) SetSpot(q Quote) {
@@ -73,6 +102,7 @@ func (h *Hub) SetSpot(q Quote) {
 	h.sUpd++
 	h.sLast = q.RecvMS
 	h.mu.Unlock()
+	h.notify(q.Symbol)
 }
 
 func (h *Hub) SetPerp(q Quote) {
@@ -85,6 +115,7 @@ func (h *Hub) SetPerp(q Quote) {
 	h.pUpd++
 	h.pLast = q.RecvMS
 	h.mu.Unlock()
+	h.notify(q.Symbol)
 }
 
 func (h *Hub) Spot(symbol string) (Quote, bool) {
