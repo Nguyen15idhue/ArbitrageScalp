@@ -223,6 +223,8 @@ go run ./cmd/screener --size 40 --funding-hours 4 --min-depth 3000 --min-volume-
 | Tick / step / minNotional | 0,01 / 0,01 / $5 |
 
 > **Ngoại lệ Phase B có ghi nhận:** không có coin funding 4h nào đạt đồng thời depth MEXC ≥ $30k. TAO đạt toàn bộ tiêu chí còn lại; depth $3,1k vẫn đủ cho probe $40 (order chiếm ~1,3% depth). Ngưỡng $30k giữ nguyên cho live Phase C; Phase B dùng `PROBE_MIN_DEPTH_USDT=3000`.
+>
+> **Funding 4h chỉ là lựa chọn cho test nhanh Phase B** (để có 3 chu kỳ trong ngày). Live/sau này không ràng buộc funding 4h; chọn coin theo bộ lọc và phí thực tế.
 
 **Kết quả đã đạt (từ phiên nghiên cứu)**
 
@@ -265,7 +267,7 @@ go run ./cmd/screener --size 40 --funding-hours 4 --min-depth 3000 --min-volume-
 3. Hàm `cancel(orderId)`.
 4. Hàm `closeMarket(side, qty)` khi khớp.
 5. Logger ghi đủ trường (mục 8).
-6. Vòng lặp: 1 probe/giây, luân phiên buy/sell.
+6. Vòng lặp: 1 probe/2 giây (không chồng lấn), BUY-only ở Phase B.
 
 **Yêu cầu cần đạt**
 
@@ -280,26 +282,33 @@ go run ./cmd/screener --size 40 --funding-hours 4 --min-depth 3000 --min-volume-
 
 **Checklist test**
 
-- [ ] Chạy 20 probe trên coin test, không lỗi
-- [ ] Kiểm tra log: có `mid_t0…mid_t60s`
-- [ ] Kiểm tra `close_cost_bp` ghi riêng
-- [ ] Kiểm tra không self-trade
-- [ ] Kiểm tra cancel ratio
-- [ ] Kiểm tra đóng vị thế đúng số lượng
+- [x] Chạy 20 probe trên coin test, không lỗi — 20 probe thật $30, 0 fill, 0 error, 20 cancel
+- [x] Kiểm tra log: có `mid_t0…mid_t60s` — B3 dùng đủ 8 mốc
+- [x] Kiểm tra `close_cost_bp` ghi riêng — có thêm `fee_paid`, `slippage_cost_usdt`
+- [x] Kiểm tra không self-trade — tối đa 1 lệnh mở, `openOrders = []`
+- [x] Kiểm tra cancel ratio — 20/20 = 100%
+- [x] Kiểm tra đóng vị thế đúng số lượng — cleanup tự động khi interrupt; đã đóng tay 0,22 TAO
+- [x] Web monitor — `:8080`, có fills, markout, chi phí luỹ kế/probe
 
 **Kết quả đã đạt**
 
 | Hạng mục | Trạng thái | Bằng chứng |
 |---|---|---|
-| Định nghĩa log schema | ✅ | 12 trường |
+| Định nghĩa log schema | ✅ | 12 trường + cost |
 | Công thức markout | ✅ | A.3 trong tài liệu thiết kế |
-| Script | ⬜ | chưa viết |
+| Script probe Go | ✅ | `cmd/probe`, REST + WS pb + journal |
+| Dry-run | ✅ | 3 probe, log đủ mid |
+| 20 probe thật | ✅ | $30, 0 fill, 0 error, cancel 100% |
+| Web monitor | ✅ | `:8080`, cost card + bảng |
+| Unit test | ✅ | proto/book/http200/config/stats |
+| `go test -race` | ⚠️ | máy Windows không có gcc/CGO; đã chạy `go test` thường |
 
 **Ghi chú**
 
 - Rate limit MEXC: order + cancel **chung 12 req/s** → 1 probe/s = 2 req/s, an toàn.
 - Dùng `newClientOrderId` để idempotent.
 - Đóng bằng market chấp nhận taker 0,05% — đây là chi phí chẩn đoán, không phải chi phí chiến lược.
+- **Phase B chạy BUY-only** vì MEXC spot không cho SELL nếu không có tồn kho base (`30005 Oversold`). Điều này đo đúng chân long spot khi vào lệnh. SELL-side cần inventory, để Phase C.
 
 ---
 

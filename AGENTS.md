@@ -299,6 +299,8 @@ Không bỏ qua gate. Không chạy tiếp khi gate trước chưa đạt.
 ### 8.2 Trạng thái Pha B hiện tại
 
 - B1: gần xong. Còn **chọn coin** và điền `PROBE_SYMBOL`.
+- Coin Phase B hiện tại: **TAOUSDT**, funding 4h chỉ để chạy nhanh 3 chu kỳ/ngày. **Không** áp đặt funding 4h cho live/sau này.
+- Phase B chạy **BUY-only** vì MEXC spot không cho SELL nếu không có tồn kho base (`30005 Oversold`). SELL-side để Phase C khi có inventory.
 - Số dư $92,12: **giữ nguyên** theo quyết định; đủ tồn kho $60–80 + phí ~$12.
 - IP whitelist: chưa đặt (không bắt buộc; key hết hạn sau 90 ngày).
 - B2–B7: chưa bắt đầu.

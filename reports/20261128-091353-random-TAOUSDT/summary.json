@@ -1,0 +1,73 @@
+{
+  "runs": [
+    "F:\\3.Laptrinh\\1. Project\\4. Crypto\\7.ArbitrageScalp\\ArbitrageScalp\\data\\20261128-091353-random-TAOUSDT"
+  ],
+  "count": 20,
+  "filled": 0,
+  "cancelled": 20,
+  "dry_run": 0,
+  "fill_rate_pct": 0,
+  "markouts": [
+    {
+      "offset_ms": 200,
+      "mean_bp": 0,
+      "ci95_bp": 0,
+      "n": 0
+    },
+    {
+      "offset_ms": 1000,
+      "mean_bp": 0,
+      "ci95_bp": 0,
+      "n": 0
+    },
+    {
+      "offset_ms": 2000,
+      "mean_bp": 0,
+      "ci95_bp": 0,
+      "n": 0
+    },
+    {
+      "offset_ms": 5000,
+      "mean_bp": 0,
+      "ci95_bp": 0,
+      "n": 0
+    },
+    {
+      "offset_ms": 10000,
+      "mean_bp": 0,
+      "ci95_bp": 0,
+      "n": 0
+    },
+    {
+      "offset_ms": 30000,
+      "mean_bp": 0,
+      "ci95_bp": 0,
+      "n": 0
+    },
+    {
+      "offset_ms": 60000,
+      "mean_bp": 0,
+      "ci95_bp": 0,
+      "n": 0
+    }
+  ],
+  "fill_edge_bp": 0,
+  "adverse_10s_bp": 0,
+  "toxicity_10s_bp": 0,
+  "by_side": null,
+  "by_size": null,
+  "filled_vs_unfilled": [
+    {
+      "name": "filled",
+      "n": 0,
+      "mean_bp": 0,
+      "ci95_bp": 0
+    },
+    {
+      "name": "unfilled (counterfactual)",
+      "n": 0,
+      "mean_bp": 0,
+      "ci95_bp": 0
+    }
+  ]
+}
