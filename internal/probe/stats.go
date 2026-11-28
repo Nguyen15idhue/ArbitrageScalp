@@ -16,14 +16,17 @@ type Stats struct {
 	DryRun    bool
 	StartedAt int64
 
-	ProbesStarted int
-	ProbesDone    int
-	Fills         int
-	PartialFills  int
-	Cancels       int
-	Errors        int
-	LastError     string
-	SignalZ       float64
+	ProbesStarted    int
+	ProbesDone       int
+	Fills            int
+	PartialFills     int
+	Cancels          int
+	Errors           int
+	LastError        string
+	SignalZ          float64
+	PriceFraction    float64
+	PriceOffsetTicks int
+	PriceRandom      bool
 
 	TotalFeeUSDT       decimal.Decimal
 	TotalSlippageUSDT  decimal.Decimal
@@ -103,12 +106,22 @@ func (s *Stats) Snapshot() map[string]any {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	fillRate := 0.0
+	if s.ProbesStarted > 0 {
+		fillRate = float64(s.Fills) / float64(s.ProbesStarted) * 100
+	}
+	fillRateDone := 0.0
 	if s.ProbesDone > 0 {
-		fillRate = float64(s.Fills) / float64(s.ProbesDone) * 100
+		fillRateDone = float64(s.Fills) / float64(s.ProbesDone) * 100
 	}
 	var sum float64
 	var n int
+	fillsDone := 0
+	latestMarkout := 0.0
+	latestID := ""
 	for _, p := range s.Recent {
+		if p.TFill != 0 {
+			fillsDone++
+		}
 		if p.TFill != 0 && p.MidT10s != nil && !p.PFill.IsZero() {
 			sign := 1.0
 			if p.Side == "SELL" {
@@ -117,8 +130,11 @@ func (s *Stats) Snapshot() map[string]any {
 			m, _ := p.MidT10s.Float64()
 			f, _ := p.PFill.Float64()
 			if f > 0 {
-				sum += sign * (m - f) / f * 10000
+				v := sign * (m - f) / f * 10000
+				sum += v
 				n++
+				latestMarkout = v
+				latestID = p.ProbeID
 			}
 		}
 	}
@@ -155,8 +171,15 @@ func (s *Stats) Snapshot() map[string]any {
 		"cancels":                    s.Cancels,
 		"errors":                     s.Errors,
 		"fill_rate_pct":              fillRate,
+		"fill_rate_done_pct":         fillRateDone,
+		"fills_done":                 fillsDone,
+		"latest_markout_10s_bp":      latestMarkout,
+		"latest_markout_probe":       latestID,
 		"last_error":                 s.LastError,
 		"signal_z":                   s.SignalZ,
+		"price_fraction":             s.PriceFraction,
+		"price_offset_ticks":         s.PriceOffsetTicks,
+		"price_random":               s.PriceRandom,
 		"avg_markout_10s_bp_recent":  avgMarkout,
 		"recent_fills":               n,
 		"total_fee_usdt":             fee,

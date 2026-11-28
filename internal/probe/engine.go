@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"strings"
 	"time"
@@ -22,14 +23,17 @@ var (
 )
 
 type Engine struct {
-	cfg    *config.Config
-	mc     *mexc.Client
-	bc     *binance.Client
-	book   *marketdata.Book
-	run    *journal.Run
-	stats  *Stats
-	sig    *signal.Monitor
-	filter Filters
+	cfg     *config.Config
+	mc      *mexc.Client
+	bc      *binance.Client
+	book    *marketdata.Book
+	perp    *binance.PerpBook
+	run     *journal.Run
+	stats   *Stats
+	sig     *signal.Monitor
+	filter  Filters
+	lastZ   float64
+	lastZMS int64
 
 	baseAsset      string
 	startBase      decimal.Decimal
@@ -50,9 +54,13 @@ type Filters struct {
 }
 
 func New(cfg *config.Config, mc *mexc.Client, bc *binance.Client, book *marketdata.Book, run *journal.Run) *Engine {
+	s := NewStats(run.ID, cfg.Symbol, cfg.Mode, cfg.DryRun, time.Now().UnixMilli())
+	s.PriceFraction = cfg.PriceFraction
+	s.PriceOffsetTicks = cfg.PriceOffsetTicks
+	s.PriceRandom = cfg.PriceRandom
 	return &Engine{
-		cfg: cfg, mc: mc, bc: bc, book: book, run: run,
-		stats: NewStats(run.ID, cfg.Symbol, cfg.Mode, cfg.DryRun, time.Now().UnixMilli()),
+		cfg: cfg, mc: mc, bc: bc, book: book, perp: binance.NewPerpBook(), run: run,
+		stats: s,
 	}
 }
 
@@ -83,6 +91,12 @@ func (e *Engine) Run(ctx context.Context) error {
 			},
 		})
 	}()
+	go func() {
+		_ = binance.RunPerpWS(wsCtx, e.cfg.BinanceWSURL, e.cfg.Symbol, e.perp,
+			func(level, event, msg string, fields map[string]any) {
+				_ = e.run.AppendEvent(level, event, msg, fields)
+			})
+	}()
 
 	// Wait for the first book tick.
 	deadline := time.Now().Add(15 * time.Second)
@@ -96,19 +110,31 @@ func (e *Engine) Run(ctx context.Context) error {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	if e.cfg.Mode == "signal" {
-		sig, err := signal.New(ctx, e.mc, e.bc, e.cfg.Symbol)
-		if err != nil {
-			return fmt.Errorf("signal init: %w", err)
+	perpDeadline := time.Now().Add(10 * time.Second)
+	for e.perp.LastUpdateMS() == 0 && time.Now().Before(perpDeadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		e.sig = sig
-		med, sd := sig.Params()
-		_ = e.run.AppendEvent("info", "signal_ready", "Đã tính median/sigma basis 24h", map[string]any{
-			"median": med, "sigma": sd,
-		})
+		time.Sleep(100 * time.Millisecond)
 	}
 
-	tracker := NewTracker(e.cfg, e.book, e.run, e.stats)
+	if e.cfg.Mode == "signal" || e.cfg.RecordSignal {
+		sig, err := signal.New(ctx, e.mc, e.bc, e.cfg.Symbol)
+		if err != nil {
+			if e.cfg.Mode == "signal" {
+				return fmt.Errorf("signal init: %w", err)
+			}
+			_ = e.run.AppendEvent("warn", "signal_init_error", err.Error(), nil)
+		} else {
+			e.sig = sig
+			med, sd := sig.Params()
+			_ = e.run.AppendEvent("info", "signal_ready", "Đã tính median/sigma basis 24h", map[string]any{
+				"median": med, "sigma": sd,
+			})
+		}
+	}
+
+	tracker := NewTracker(e.cfg, e.book, e.perp, e.run, e.stats)
 	trackerCtx, trackerCancel := context.WithCancel(ctx)
 	defer trackerCancel()
 	go tracker.Run(trackerCtx)
@@ -124,7 +150,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			_ = e.run.AppendEvent("warn", "stop_file", "Phát hiện file STOP, dừng probe", nil)
 			break
 		}
-		if attempts > e.cfg.MaxCount*200 {
+		if attempts > e.maxAttempts() {
 			return fmt.Errorf("vượt quá số lần thử (%d) mà chưa đủ probe", attempts)
 		}
 		if d := time.Until(next); d > 0 {
@@ -134,16 +160,24 @@ func (e *Engine) Run(ctx context.Context) error {
 		}
 		attempts++
 
-		if e.cfg.Mode == "signal" {
-			z, err := e.sig.Z(ctx)
-			if err != nil {
-				e.stats.MarkError(err.Error())
-				_ = e.run.AppendEvent("warn", "signal_error", err.Error(), nil)
-				next = time.Now().Add(time.Second)
-				continue
+		if e.sig != nil {
+			nowZ := time.Now().UnixMilli()
+			if e.cfg.Mode == "signal" || nowZ-e.lastZMS > 5000 {
+				z, err := e.sig.Z(ctx)
+				if err != nil {
+					e.stats.MarkError(err.Error())
+					_ = e.run.AppendEvent("warn", "signal_error", err.Error(), nil)
+					if e.cfg.Mode == "signal" {
+						next = time.Now().Add(time.Second)
+						continue
+					}
+				} else {
+					e.lastZ = z
+					e.lastZMS = nowZ
+					e.stats.SetZ(z)
+				}
 			}
-			e.stats.SetZ(z)
-			if z < e.cfg.SignalZEntry {
+			if e.cfg.Mode == "signal" && e.lastZ < e.cfg.SignalZEntry {
 				next = time.Now().Add(500 * time.Millisecond)
 				continue
 			}
@@ -308,6 +342,13 @@ func (e *Engine) stopRequested() bool {
 	return err == nil
 }
 
+func (e *Engine) maxAttempts() int {
+	if e.cfg.Mode == "signal" {
+		return e.cfg.MaxCount * 2000
+	}
+	return e.cfg.MaxCount * 200
+}
+
 func (e *Engine) sideFor(i int) string {
 	switch e.cfg.SideMode {
 	case "buy":
@@ -337,8 +378,12 @@ func (e *Engine) executeProbe(ctx context.Context, idx int, side string, size de
 	if side == "SELL" {
 		price = bt.Ask
 	}
-	if e.cfg.PriceFraction > 0 {
-		frac := decimal.NewFromFloat(e.cfg.PriceFraction)
+	fracF := e.cfg.PriceFraction
+	if e.cfg.PriceRandom {
+		fracF = rand.Float64() * 0.95
+	}
+	if fracF > 0 {
+		frac := decimal.NewFromFloat(fracF)
 		tick := decimal.New(1, -int32(e.filter.PriceDecimals))
 		spread := bt.Ask.Sub(bt.Bid)
 		if side == "BUY" {
@@ -393,6 +438,7 @@ func (e *Engine) executeProbe(ctx context.Context, idx int, side string, size de
 	}
 
 	midCopy := mid
+	perpTick, hasPerp := e.perp.Snapshot()
 	rec := journal.ProbeRecord{
 		ProbeID: fmt.Sprintf("%s-%06d", e.run.ID, idx),
 		Coin:    e.cfg.Symbol, Venue: "MEXC", Side: side, Mode: e.cfg.Mode,
@@ -401,12 +447,22 @@ func (e *Engine) executeProbe(ctx context.Context, idx int, side string, size de
 			Bid: bt.Bid, Ask: bt.Ask, Mid: mid, SpreadBP: bt.SpreadBP(),
 			DepthTop: topNotional(bt),
 		},
-		MidT0:  &midCopy,
-		DryRun: e.cfg.DryRun,
+		MidT0:         &midCopy,
+		DryRun:        e.cfg.DryRun,
+		PriceFraction: fracF,
 	}
-	if e.cfg.Mode == "signal" {
+	if hasPerp {
+		pm := perpTick.Mid()
+		rec.PerpBidT0 = perpTick.Bid
+		rec.PerpAskT0 = perpTick.Ask
+		rec.PerpMidT0 = pm
+		if mid.GreaterThan(decimal.Zero) {
+			rec.BasisT0BP, _ = pm.Sub(mid).Div(mid).Mul(decimal.NewFromInt(10000)).Float64()
+		}
+	}
+	if e.sig != nil {
 		rec.TSignal = time.Now().UnixMilli()
-		rec.Z = e.stats.Snapshot()["signal_z"].(float64)
+		rec.Z = e.lastZ
 	}
 	if e.cfg.DryRun {
 		rec.Note = "dry-run: không gửi lệnh"

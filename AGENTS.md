@@ -298,12 +298,13 @@ Không bỏ qua gate. Không chạy tiếp khi gate trước chưa đạt.
 
 ### 8.2 Trạng thái Pha B hiện tại
 
-- B1: gần xong. Còn **chọn coin** và điền `PROBE_SYMBOL`.
-- Coin Phase B hiện tại: **TAOUSDT**, funding 4h chỉ để chạy nhanh 3 chu kỳ/ngày. **Không** áp đặt funding 4h cho live/sau này.
+- B1: xong. Coin Phase B: **ENAUSDT** (funding 4h chỉ để chạy nhanh 3 chu kỳ/ngày; live không ràng buộc 4h).
 - Phase B chạy **BUY-only** vì MEXC spot không cho SELL nếu không có tồn kho base (`30005 Oversold`). SELL-side để Phase C khi có inventory.
-- Số dư $92,12: **giữ nguyên** theo quyết định; đủ tồn kho $60–80 + phí ~$12.
-- IP whitelist: chưa đặt (không bắt buộc; key hết hạn sau 90 ngày).
-- B2–B7: chưa bắt đầu.
+- B2: xong. Probe core Go + web monitor + cost tracking; đã test 50 probe trên VPS.
+- B3: xong. 201 probe, 16 fills (7,96%), **markout@10s −5,12 bp** (CI ±3,00), toxicity −4,97 bp.
+- B4: đang chạy 400 probe bổ sung (tổng 600) trên VPS Tokyo; dừng nếu markout < −3 bp.
+- VPS test: `207.148.103.189`, web `:8080`, Debian 12/1GB, MEXC keep-alive ~21 ms, Binance ~4,6 ms.
+- Số dư $92,12 ban đầu; chi phí B3 ~$0,21. IP whitelist: chưa đặt (không bắt buộc; key hết hạn sau 90 ngày).
 
 ---
 

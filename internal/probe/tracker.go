@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Nguyen15idhue/ArbitrageScalp/internal/binance"
 	"github.com/Nguyen15idhue/ArbitrageScalp/internal/config"
 	"github.com/Nguyen15idhue/ArbitrageScalp/internal/journal"
 	"github.com/Nguyen15idhue/ArbitrageScalp/internal/marketdata"
@@ -13,14 +14,16 @@ import (
 )
 
 type pendingProbe struct {
-	rec journal.ProbeRecord
-	t0  int64
-	set map[int64]bool
+	rec     journal.ProbeRecord
+	t0      int64
+	set     map[int64]bool
+	gtxDone bool
 }
 
 type Tracker struct {
 	cfg   *config.Config
 	book  *marketdata.Book
+	perp  *binance.PerpBook
 	run   *journal.Run
 	stats *Stats
 
@@ -28,8 +31,8 @@ type Tracker struct {
 	items map[string]*pendingProbe
 }
 
-func NewTracker(cfg *config.Config, book *marketdata.Book, run *journal.Run, stats *Stats) *Tracker {
-	return &Tracker{cfg: cfg, book: book, run: run, stats: stats, items: map[string]*pendingProbe{}}
+func NewTracker(cfg *config.Config, book *marketdata.Book, perp *binance.PerpBook, run *journal.Run, stats *Stats) *Tracker {
+	return &Tracker{cfg: cfg, book: book, perp: perp, run: run, stats: stats, items: map[string]*pendingProbe{}}
 }
 
 func (t *Tracker) Add(rec journal.ProbeRecord, t0 int64) {
@@ -69,6 +72,52 @@ func (t *Tracker) step(now int64) {
 				continue
 			}
 			t.setMark(p, off, mid)
+		}
+		if !p.gtxDone && now >= p.t0+1000 {
+			p.gtxDone = true
+			ask := p.rec.PerpAskT0
+			if ask.GreaterThan(decimal.Zero) {
+				trades := t.perp.TradesBetween(p.t0, p.t0+1000)
+				count := 0
+				first := decimal.Zero
+				fill200, fill1s := false, false
+				for _, tr := range trades {
+					if !tr.BuyerMaker && tr.Price.GreaterThanOrEqual(ask) {
+						count++
+						if first.IsZero() {
+							first = tr.Price
+						}
+						if tr.TimeMS <= p.t0+200 {
+							fill200 = true
+						}
+						fill1s = true
+					}
+				}
+				p.rec.GTXFill200ms = fill200
+				p.rec.GTXFill1s = fill1s
+				p.rec.GTXFillPrice = first
+				p.rec.GTXTradeCount1s = count
+			}
+		}
+		for _, off := range []int64{10000, 60000} {
+			pm, _, ok := t.perp.MidAt(p.t0 + off)
+			if !ok {
+				continue
+			}
+			sm, _, sok := t.book.MidAt(p.t0 + off)
+			if !sok || sm.IsZero() {
+				continue
+			}
+			basis, _ := pm.Sub(sm).Div(sm).Mul(decimal.NewFromInt(10000)).Float64()
+			m := pm
+			b := basis
+			if off == 10000 {
+				p.rec.PerpMidT10s = &m
+				p.rec.BasisT10sBP = &b
+			} else {
+				p.rec.PerpMidT60s = &m
+				p.rec.BasisT60sBP = &b
+			}
 		}
 		if now >= p.t0+maxOff+1000 {
 			if err := t.run.AppendProbe(p.rec); err == nil {

@@ -39,6 +39,13 @@ type ProbeRecord struct {
 
 	BookAtPlace BookSnapshot `json:"book_at_place"`
 
+	PriceFraction float64 `json:"price_fraction,omitempty"`
+
+	PerpBidT0 decimal.Decimal `json:"perp_bid_t0,omitempty"`
+	PerpAskT0 decimal.Decimal `json:"perp_ask_t0,omitempty"`
+	PerpMidT0 decimal.Decimal `json:"perp_mid_t0,omitempty"`
+	BasisT0BP float64         `json:"basis_t0_bp,omitempty"`
+
 	TCancel int64 `json:"t_cancel,omitempty"`
 
 	TFill     int64           `json:"t_fill,omitempty"`
@@ -54,6 +61,15 @@ type ProbeRecord struct {
 	MidT10s *decimal.Decimal `json:"mid_t10s,omitempty"`
 	MidT30s *decimal.Decimal `json:"mid_t30s,omitempty"`
 	MidT60s *decimal.Decimal `json:"mid_t60s,omitempty"`
+
+	PerpMidT10s     *decimal.Decimal `json:"perp_mid_t10s,omitempty"`
+	BasisT10sBP     *float64         `json:"basis_t10s_bp,omitempty"`
+	PerpMidT60s     *decimal.Decimal `json:"perp_mid_t60s,omitempty"`
+	BasisT60sBP     *float64         `json:"basis_t60s_bp,omitempty"`
+	GTXFill200ms    bool             `json:"gtx_fill_200ms,omitempty"`
+	GTXFill1s       bool             `json:"gtx_fill_1s,omitempty"`
+	GTXFillPrice    decimal.Decimal  `json:"gtx_fill_price,omitempty"`
+	GTXTradeCount1s int              `json:"gtx_trade_count_1s,omitempty"`
 
 	TClose           int64           `json:"t_close,omitempty"`
 	PClose           decimal.Decimal `json:"p_close,omitempty"`

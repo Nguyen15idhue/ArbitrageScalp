@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -76,11 +77,16 @@ func main() {
 		cfg.DryRun = b
 	}
 	if *fraction != "" {
-		f, e := strconv.ParseFloat(*fraction, 64)
-		if e != nil {
-			fail("fraction: " + e.Error())
+		if strings.EqualFold(*fraction, "random") {
+			cfg.PriceRandom = true
+		} else {
+			f, e := strconv.ParseFloat(*fraction, 64)
+			if e != nil {
+				fail("fraction: " + e.Error())
+			}
+			cfg.PriceFraction = f
+			cfg.PriceRandom = false
 		}
-		cfg.PriceFraction = f
 	}
 	if *offsetTicks >= 0 {
 		cfg.PriceOffsetTicks = *offsetTicks

@@ -86,7 +86,7 @@ main{padding:18px 22px;max-width:1200px;margin:0 auto}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px}
 .card .k{color:var(--dim);font-size:12px;margin-bottom:6px}.card .v{font-size:22px;font-weight:600;font-variant-numeric:tabular-nums}
-.card .v.ok{color:var(--ok)}.card .v.warn{color:var(--warn)}.card .v.bad{color:var(--bad)}
+.card .v.ok{color:var(--ok)}.card .v.warn{color:var(--warn)}.card .v.bad{color:var(--bad)}.sub{color:var(--dim);font-size:11px;margin-top:4px}
 table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
 th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 th:first-child,td:first-child{text-align:left}th{color:var(--dim);font-weight:500;font-size:12px}
@@ -103,8 +103,8 @@ footer{color:var(--dim);font-size:12px;padding:12px 22px 30px;max-width:1200px;m
   <div class="card"><div class="k">Probe đã đặt</div><div class="v" id="started">0</div><div class="bar"><i id="bar"></i></div></div>
   <div class="card"><div class="k">Probe hoàn tất</div><div class="v" id="done">0</div></div>
   <div class="card"><div class="k">Fills</div><div class="v ok" id="fills">0</div></div>
-  <div class="card"><div class="k">Fill rate</div><div class="v" id="fillrate">0%</div></div>
-  <div class="card"><div class="k">Markout@10s (gần đây)</div><div class="v" id="markout">—</div></div>
+  <div class="card"><div class="k">Fill rate (fills / đã đặt)</div><div class="v" id="fillrate">0%</div><div class="sub" id="filldetail">0 / 0</div></div>
+  <div class="card"><div class="k">Markout@10s TB (fills đã đủ 60s)</div><div class="v" id="markout">—</div><div class="sub" id="lastmo"></div></div>
   <div class="card"><div class="k">Lỗi</div><div class="v" id="errors">0</div></div>
   <div class="card"><div class="k">Chi phí luỹ kế</div><div class="v" id="cost">$0.0000</div><div class="k" id="costdetail" style="margin-top:6px"></div></div>
   <div class="card"><div class="k">Chi phí / probe</div><div class="v" id="costprobe">$0.0000</div></div>
@@ -112,17 +112,19 @@ footer{color:var(--dim);font-size:12px;padding:12px 22px 30px;max-width:1200px;m
 <div class="err" id="lasterr"></div>
 <table><thead><tr><th>Probe</th><th>Phía</th><th>Giá đặt</th><th>Fill</th><th>Mid@10s</th><th>Markout bp</th><th>Phí $</th><th>Trượt $</th><th>Cost $</th><th>Trạng thái</th></tr></thead><tbody id="rows"><tr><td colspan="10" style="text-align:center;color:#8b949e">chưa có dữ liệu</td></tr></tbody></table>
 </main>
-<footer>Dữ liệu đọc từ bộ nhớ tiến trình probe. Làm mới mỗi 2 giây. Raw log: data/&lt;run_id&gt;/probes.jsonl</footer>
+<footer>Fills = số probe maker khớp; mỗi fill tạo 2 trade (mua maker + bán market đóng). Bảng chỉ hiện probe đã đủ 60s, nên số fills có thể cao hơn số dòng FILL. Làm mới mỗi 2 giây.</footer>
 <script>
 const $=id=>document.getElementById(id);
 const fmt=(x,n=2)=>(x===null||x===undefined||isNaN(x))?'—':Number(x).toFixed(n);
 async function tick(){
   try{
     const s=await (await fetch('/api/summary',{cache:'no-store'})).json();
-    $('sub').textContent=(s.symbol||'')+' · '+(s.mode||'')+' · '+(s.dry_run?'DRY-RUN':'THẬT')+' · '+(s.run_id||'');
+    $('sub').textContent=(s.symbol||'')+' · '+(s.mode||'')+' · '+(s.dry_run?'DRY-RUN':'THẬT')+' · frac='+(s.price_random?'random':fmt(s.price_fraction,2))+' · '+(s.run_id||'');
     $('started').textContent=s.probes_started??0; $('done').textContent=s.probes_done??0;
     $('fills').textContent=s.fills??0; $('fillrate').textContent=fmt(s.fill_rate_pct,1)+'%';
+    $('filldetail').textContent=(s.fills??0)+' / '+(s.probes_started??0)+' đã đặt · '+(s.fills_done??0)+' đã đủ 60s';
     const mo=Number(s.avg_markout_10s_bp_recent||0); $('markout').textContent=(s.recent_fills?fmt(mo,2):'—');
+    $('lastmo').textContent=s.latest_markout_probe?('probe cuối: '+fmt(s.latest_markout_10s_bp,2)+' bp'):'';
     $('markout').className='v '+(mo>=0?'ok':'bad');
     $('errors').textContent=s.errors??0; $('errors').className='v '+(s.errors?'bad':'');
     $('lasterr').textContent=s.last_error?('Lỗi gần nhất: '+s.last_error):'';

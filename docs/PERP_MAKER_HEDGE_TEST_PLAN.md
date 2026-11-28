@@ -144,6 +144,22 @@ z(t)     = (b_mid(t) − median_1440) / σ_1440
 
 **Gate 0:** 100% entry maker hoặc reject; 0 taker; 0 lệnh treo.
 
+### 6.3 Kết quả Phase 0 (2026-11-28, VPS Tokyo)
+
+| Kiểm tra | Kết quả |
+|---|---|
+| Clock Binance | −3 ms |
+| USDT futures | 99,345 |
+| Leverage ENA | 2x |
+| Fee | maker 0,02% / taker 0,05% |
+| GTX tại ask | 10/10 `NEW`, `executedQty=0`, hủy sạch |
+| GTX crossing | reject `-5022`, không fill |
+| GTX fill test | 50 ENA, `maker=true`, fee 0,00100669 USDT (0,02%) |
+| Vị thế sau test | 0 |
+| Lệnh treo | 0 |
+
+**Gate 0: ĐẠT.** Không có entry taker; GTX hoạt động đúng post-only.
+
 ---
 
 ## 7. Phase 1 — Backtest đa coin

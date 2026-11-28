@@ -76,10 +76,21 @@ func (c *Client) FundingInfo(ctx context.Context) ([]FundingInfo, error) {
 }
 
 type SymbolInfo struct {
-	Symbol       string `json:"symbol"`
-	Status       string `json:"status"`
-	ContractType string `json:"contractType"`
-	QuoteAsset   string `json:"quoteAsset"`
+	Symbol            string         `json:"symbol"`
+	Status            string         `json:"status"`
+	ContractType      string         `json:"contractType"`
+	QuoteAsset        string         `json:"quoteAsset"`
+	PricePrecision    int            `json:"pricePrecision"`
+	QuantityPrecision int            `json:"quantityPrecision"`
+	Filters           []SymbolFilter `json:"filters"`
+}
+
+type SymbolFilter struct {
+	FilterType string `json:"filterType"`
+	TickSize   string `json:"tickSize"`
+	StepSize   string `json:"stepSize"`
+	MinQty     string `json:"minQty"`
+	Notional   string `json:"notional"`
 }
 
 type ExchangeInfo struct {

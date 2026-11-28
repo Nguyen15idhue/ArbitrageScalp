@@ -20,6 +20,11 @@ type Config struct {
 	MEXCBaseURL    string
 	MEXCWSURL      string
 	MEXCRecvWindow int
+	BinanceWSURL   string
+	BinanceAPIKey  string
+	BinanceSecret  string
+	BinanceBaseURL string
+	BinanceRecvWindow int
 
 	Symbol       string
 	FundingHours int
@@ -40,6 +45,8 @@ type Config struct {
 	CloseSlippageBP  int
 	PriceOffsetTicks int
 	PriceFraction    float64
+	PriceRandom      bool
+	RecordSignal     bool
 
 	DryRun          bool
 	MaxNotionalUSDT decimal.Decimal
@@ -57,6 +64,9 @@ func defaults() *Config {
 		MEXCBaseURL:      "https://api.mexc.com",
 		MEXCWSURL:        "wss://wbs-api.mexc.com/ws",
 		MEXCRecvWindow:   5000,
+		BinanceWSURL:     "wss://fstream.binance.com",
+		BinanceBaseURL:   "https://fapi.binance.com",
+		BinanceRecvWindow: 5000,
 		FundingHours:     4,
 		MinDepthUSDT:     decimal.NewFromInt(3000),
 		Mode:             "random",
@@ -73,6 +83,7 @@ func defaults() *Config {
 		CloseSlippageBP:  30,
 		PriceOffsetTicks: 0,
 		PriceFraction:    0,
+		RecordSignal:     true,
 		DryRun:           true,
 		MaxNotionalUSDT:  decimal.NewFromInt(100),
 		MaxOpenOrders:    1,
@@ -148,13 +159,24 @@ func Load(path string) (*Config, error) {
 	}
 	c.MEXCAPIKey = get("MEXC_API_KEY")
 	c.MEXCSecret = get("MEXC_API_SECRET")
+	c.BinanceAPIKey = get("BINANCE_API_KEY")
+	c.BinanceSecret = get("BINANCE_API_SECRET")
+	if v := get("BINANCE_FAPI_BASE_URL"); v != "" {
+		c.BinanceBaseURL = strings.TrimRight(v, "/")
+	}
 	if v := get("MEXC_BASE_URL"); v != "" {
 		c.MEXCBaseURL = strings.TrimRight(v, "/")
 	}
 	if v := get("MEXC_WS_URL"); v != "" {
 		c.MEXCWSURL = v
 	}
+	if v := get("BINANCE_WS_URL"); v != "" {
+		c.BinanceWSURL = strings.TrimRight(v, "/")
+	}
 	if c.MEXCRecvWindow, err = getInt("MEXC_RECV_WINDOW", c.MEXCRecvWindow); err != nil {
+		return nil, err
+	}
+	if c.BinanceRecvWindow, err = getInt("BINANCE_RECV_WINDOW", c.BinanceRecvWindow); err != nil {
 		return nil, err
 	}
 	c.Symbol = strings.ToUpper(get("PROBE_SYMBOL"))
@@ -227,6 +249,12 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("PROBE_PRICE_FRACTION: %w", e)
 		}
 		c.PriceFraction = f
+	}
+	if c.PriceRandom, err = getBool("PROBE_PRICE_RANDOM", c.PriceRandom); err != nil {
+		return nil, err
+	}
+	if c.RecordSignal, err = getBool("PROBE_RECORD_SIGNAL", c.RecordSignal); err != nil {
+		return nil, err
 	}
 	if c.DryRun, err = getBool("SAFETY_DRY_RUN", c.DryRun); err != nil {
 		return nil, err
@@ -309,6 +337,7 @@ func (c *Config) Hash() string {
 		strconv.Itoa(c.StaleMS), strconv.Itoa(c.FundingHours), c.MinDepthUSDT.String(),
 		strconv.Itoa(c.PriceOffsetTicks),
 		strconv.FormatFloat(c.PriceFraction, 'f', 4, 64),
+		strconv.FormatBool(c.PriceRandom),
 	}, "|")
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])[:12]
@@ -330,6 +359,8 @@ func (c *Config) Redacted() map[string]any {
 		"mid_offsets_ms":     c.MidOffsetsMS,
 		"price_offset_ticks": c.PriceOffsetTicks,
 		"price_fraction":     c.PriceFraction,
+		"price_random":       c.PriceRandom,
+		"record_signal":      c.RecordSignal,
 		"signal_z_entry":     c.SignalZEntry,
 		"stale_ms":           c.StaleMS,
 		"funding_hours":      c.FundingHours,
