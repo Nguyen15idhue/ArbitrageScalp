@@ -79,7 +79,8 @@ def restart():
     log("restart perpscan")
     logf = open(ROOT / "logs" / "perpscan.out", "a", encoding="utf-8")
     cmd = ["setsid", "-f", "./perpscan", "--symbols", SYMBOLS, "--size", "5",
-           "--per-symbol", "5", "--minutes", "480", "--max-active", "3", "--listen", ":8080"]
+           "--per-symbol", "5", "--minutes", "480", "--max-active", "3",
+           "--params", "data/signal_params.json", "--listen", ":8080"]
     env = dict(os.environ)
     env["WEB_ADDR"] = ":8080"
     subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=logf, stderr=logf)
@@ -133,6 +134,8 @@ def main():
     seen_fills = set()
     fill_rows = []
     dead_count = 0
+    feed_bad = 0
+    feed_restarts = 0
     end = time.time() + DURATION
     last_log = 0
 
@@ -151,6 +154,24 @@ def main():
         dead_count = 0
         if not alive():
             restart()
+
+        feed = d.get("feed") or {}
+        s_age = feed.get("spot_last_age_ms")
+        p_age = feed.get("perp_last_age_ms")
+        feed_dead = s_age is None or p_age is None or s_age > 60000 or p_age > 60000
+        if feed_dead:
+            feed_bad += 1
+            if feed_bad >= 3:
+                feed_restarts += 1
+                log(f"feed chết: spot_age={s_age} perp_age={p_age} -> restart lần {feed_restarts}")
+                if feed_restarts > 3:
+                    close_all("feed WebSocket không phục hồi sau 3 lần restart")
+                subprocess.run(["pkill", "-INT", "-x", "perpscan"], capture_output=True)
+                time.sleep(2)
+                restart()
+                feed_bad = 0
+        else:
+            feed_bad = 0
 
         ov = d.get("overview", {})
         syms = d.get("symbols") or []
@@ -212,7 +233,8 @@ def main():
                     close_all(f"vị thế mồ côi {p.get('symbol')} amt={amt}")
 
         if time.time() - last_log >= 120:
-            log(f"ok z_ge3={ov.get('z_ge3')} attempts={ov.get('attempts')} fills={ov.get('fills')} active={ov.get('active')} errors={ov.get('errors')}")
+            log(f"ok z_ge3={ov.get('z_ge3')} attempts={ov.get('attempts')} fills={ov.get('fills')} "
+                f"active={ov.get('active')} spot_age={s_age} perp_age={p_age}")
             last_log = time.time()
         time.sleep(20)
     log("guard hết 1 giờ; perpscan vẫn chạy nếu không có sự cố.")

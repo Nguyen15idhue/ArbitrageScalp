@@ -1,0 +1,61 @@
+package main
+
+// page is the single dashboard served on the single listening port.
+const page = `<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Phase 0.5 — Perp Maker Dashboard</title>
+<style>:root{--bg:#0d1117;--p:#161b22;--l:#30363d;--t:#e6edf3;--d:#8b949e;--ok:#3fb950;--bad:#f85149;--w:#d29922;--b:#58a6ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:14px/1.45 "Segoe UI",system-ui,sans-serif}
+header{padding:16px 22px;border-bottom:1px solid var(--l);display:flex;justify-content:space-between;align-items:center;gap:12px}
+h1{font-size:18px;margin:0}h2{font-size:14px;margin:22px 0 8px;color:#c9d1d9}small{color:var(--d)}
+main{padding:18px 22px;max-width:1400px;margin:auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.card{background:var(--p);border:1px solid var(--l);border-radius:9px;padding:10px}.k{color:var(--d);font-size:12px}.v{font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
+.feed{display:flex;flex-wrap:wrap;gap:14px;align-items:center;background:var(--p);border:1px solid var(--l);border-radius:9px;padding:10px 12px;margin-top:14px;font-size:13px}
+.pill{border:1px solid var(--l);border-radius:999px;padding:2px 9px;font-size:12px}
+table{width:100%;border-collapse:collapse;background:var(--p);border:1px solid var(--l);border-radius:9px;overflow:hidden}
+th,td{padding:7px 9px;border-bottom:1px solid var(--l);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}th:first-child,td:first-child{text-align:left}
+th{color:var(--d);font-size:12px;font-weight:500}tr:last-child td{border-bottom:0}.ok{color:var(--ok)}.bad{color:var(--bad)}.w{color:var(--w)}.b{color:var(--b)}.d{color:var(--d)}
+.err{color:var(--bad);font-size:12px;margin-top:10px;word-break:break-word}footer{color:var(--d);font-size:12px;padding:12px 22px 30px;max-width:1400px;margin:auto}
+</style></head><body><header><div><h1>Phase 0.5 — Perp Maker Dashboard</h1><small id="sub">đang tải…</small></div><small id="clock"></small></header>
+<main>
+<div class="grid" id="cards"></div>
+<div class="feed" id="feed">đang kiểm tra feed…</div>
+<h2>Tín hiệu theo coin</h2>
+<table><thead><tr><th>Coin</th><th>z</th><th>Age</th><th>Spot mid</th><th>Perp mid</th><th>Basis (bp)</th><th>Disloc (bp)</th><th>Attempts</th><th>Fills</th><th>Markout@10s</th><th>Markout@60s</th><th>TTF</th><th>Trạng thái</th></tr></thead><tbody id="syms"><tr><td colspan="13" class="d" style="text-align:center">đang tải</td></tr></tbody></table>
+<h2>Fills gần đây</h2>
+<table><thead><tr><th>Thời gian</th><th>Coin</th><th>z</th><th>Disloc (bp)</th><th>Giá khớp</th><th>Qty</th><th>TTF</th><th>Markout@10s</th><th>Markout@60s</th><th>Fee</th><th>Maker</th></tr></thead><tbody id="fills"><tr><td colspan="11" class="d" style="text-align:center">chưa có fill</td></tr></tbody></table>
+<div class="err" id="err"></div>
+</main><footer>1 process · 1 port · Phase 0.5 perp-only · giá qua WebSocket (MEXC spot pb + Binance perp), không poll REST · chỉ vào z≥3 · size $5 · tối đa 3 vị thế · đóng sau 60s. Làm mới 2s.</footer>
+<script>
+const $=id=>document.getElementById(id);
+const fmt=(x,n=2)=>(x===null||x===undefined||isNaN(x))?'—':Number(x).toFixed(n);
+const ttf=ms=>ms?(ms/1000).toFixed(1)+'s':'—';
+const age=ms=>(ms===null||ms===undefined||ms<0)?'—':(ms<1000?ms+'ms':(ms/1000).toFixed(1)+'s');
+function card(k,v,cls){return '<div class="card"><div class="k">'+k+'</div><div class="v '+(cls||'')+'">'+v+'</div></div>'}
+async function tick(){try{
+const d=await(await fetch('/api/summary',{cache:'no-store'})).json();const o=d.overview,f=d.feed||{};
+$('sub').textContent=o.symbols+' coin · uptime '+Math.floor(o.uptime_s/60)+'m';
+$('cards').innerHTML=[
+ card('z≥3',o.z_ge3,o.z_ge3>0?'ok':''),
+ card('Attempts',o.attempts),
+ card('Fills',o.fills),
+ card('Fill rate',fmt(o.fill_rate,1)+'%'),
+ card('Active',o.active,o.active>0?'w':''),
+ card('Markout TB@10s',fmt(o.avg_markout10),o.avg_markout10>=0?'ok':'bad'),
+ card('Markout TB@60s',fmt(o.avg_markout60),o.avg_markout60>=0?'ok':'bad')
+].join('');
+const sAge=f.spot_last_age_ms,pAge=f.perp_last_age_ms;
+const bad1=x=>x<0||x>5000;
+$('feed').innerHTML='<span class="pill '+((!bad1(sAge))?'ok':'bad')+'">MEXC spot WS: '+(bad1(sAge)?'mất dữ liệu':'ok')+' · age '+age(sAge)+'</span>'+
+ '<span class="pill '+((!bad1(pAge))?'ok':'bad')+'">Binance perp WS: '+(bad1(pAge)?'mất dữ liệu':'ok')+' · age '+age(pAge)+'</span>'+
+ '<span class="d">updates spot='+(f.spot_updates||0)+' perp='+(f.perp_updates||0)+'</span>';
+$('syms').innerHTML=(d.symbols||[]).map(s=>{
+ const zc=s.z>=3?'ok':(s.z>0?'w':'');
+ const status=s.active?'<span class="b">ACTIVE</span>':(s.z>=3?'<span class="ok">ZONE</span>':'<span class="d">WAIT</span>');
+ return '<tr><td>'+s.symbol+'</td><td class="'+zc+'">'+fmt(s.z)+'</td><td class="d">'+age(Date.now()-s.z_ms)+'</td><td>'+(s.spot_mid?fmt(s.spot_mid,6):'—')+'</td><td>'+(s.perp_mid?fmt(s.perp_mid,6):'—')+'</td><td>'+fmt(s.basis_bp)+'</td><td class="'+(s.disloc_bp>=0?'ok':'bad')+'">'+fmt(s.disloc_bp)+'</td><td>'+s.attempts+'</td><td>'+s.fills+'</td><td class="'+(s.markout10>=0?'ok':'bad')+'">'+fmt(s.markout10)+'</td><td class="'+(s.markout60>=0?'ok':'bad')+'">'+fmt(s.markout60)+'</td><td>'+ttf(s.ttf_ms)+'</td><td>'+status+'</td></tr>'
+}).join('')||'<tr><td colspan="13" class="d">—</td></tr>';
+$('fills').innerHTML=(d.fills||[]).map(f=>'<tr><td>'+new Date(f.time).toLocaleTimeString('vi-VN')+'</td><td>'+f.symbol+'</td><td>'+fmt(f.z)+'</td><td>'+fmt(f.disloc_bp)+'</td><td>'+f.p_fill+'</td><td>'+f.qty+'</td><td>'+ttf(f.ttf_ms)+'</td><td class="'+(f.markout10>=0?'ok':'bad')+'">'+fmt(f.markout10)+'</td><td class="'+(f.markout60>=0?'ok':'bad')+'">'+fmt(f.markout60)+'</td><td>'+f.fee+'</td><td>'+(f.maker?'✓':'✗')+'</td></tr>').join('')||'<tr><td colspan="11" class="d" style="text-align:center">chưa có fill</td></tr>';
+$('err').textContent=(d.symbols||[]).filter(s=>s.last_error).map(s=>s.symbol+': '+s.last_error).join(' | ');
+}catch(e){$('err').textContent='Lỗi dashboard: '+e}
+$('clock').textContent=new Date().toLocaleTimeString('vi-VN')}
+tick();setInterval(tick,2000);
+</script></body></html>`

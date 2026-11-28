@@ -43,6 +43,8 @@ Chỉ tin các kết quả có bằng chứng. Các số dưới đây đã ki�
 | WS bookTicker pb | ~10 msg/s, ack `code:0` | `wss://wbs-api.mexc.com/ws` |
 | Lệch đồng hồ | +3…+13 ms | `/api/v3/time` |
 | REST latency từ VN | ~120–150 ms | đo thực tế |
+| MEXC REST từ IP VPS Tokyo | **403 toàn bộ endpoint** (Akamai) sau ~1h poll `bookTicker` 5 req/s | `curl /ping /time /klines /bookTicker` đều 403; máy local 200 |
+| MEXC WS từ IP VPS | OK, 1 connection 10 stream pb, ~100 msg/s | `scripts/` probe 2026-11-28 |
 | MEXC spot order WS | **Không có**, bắt buộc REST | tài liệu thiết kế |
 
 **Quy tắc kiểm tra phí:** luôn đọc `exchangeInfo` cấp symbol và `/api/v3/tradeFee`; **không** suy ra quyền key từ `canWithdraw`; **không** dùng phí web/App.
@@ -152,6 +154,7 @@ Khi dừng: hủy mọi lệnh mở, đóng mọi vị thế còn lại bằng m
 - Reconnect có backoff; resubscribe sau reconnect; phát hiện stale > 2 s.
 - Mỗi connection ≤ 30 stream; ping theo yêu cầu sàn.
 - Mid luôn lấy từ **bookTicker cùng venue**, không lấy giá sàn kia.
+- **Không poll REST `bookTicker` theo từng coin.** Giá trong hot path phải đến từ WS (MEXC pb + Binance combined stream) và có kiểm tra stale ≤ 2 s. REST chỉ dùng cho klines, order và account. Poll REST 5 req/s đã làm MEXC chặn 403 toàn bộ endpoint của IP VPS.
 
 ### 5.6 Concurrency
 

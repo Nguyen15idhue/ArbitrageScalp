@@ -212,6 +212,30 @@ toxicity = markout(filled) − markout(unfilled counterfactual)
 
 **Gate 0.5:** markout@60s > 0; toxicity ≥ 0; P(fill 3 phút) đủ lớn. Nếu markout âm → đảo chân thất bại; dừng.
 
+### 7.1 Hạ tầng dữ liệu Phase 0.5 (2026-11-28) — WS-only, MEXC REST bị chặn
+
+**Sự cố:** từ IP VPS Tokyo, **toàn bộ** `api.mexc.com` trả `403 Access Denied` (Akamai, `errors.edgesuite.net`), gồm cả `/api/v3/ping`, `/api/v3/time`, `/api/v3/klines`, `/api/v3/ticker/bookTicker`. Cùng URL gọi từ máy local: `200`.
+
+**Nguyên nhân:** runner cũ poll REST `bookTicker` cho từng coin mỗi 2 s → 10 coin ≈ **5 req/s liên tục**, vượt ngưỡng WAF của MEXC cho IP lạ.
+
+**Cách sửa — bỏ REST khỏi hot path:**
+- Spot MEXC: **một** connection WS protobuf, subscribe 10 stream `spot@public.aggre.bookTicker.v3.api.pb@100ms@SYMBOL` (giới hạn 30 stream/connection).
+- Perp Binance: **một** combined stream `bookTicker` cho 10 symbol.
+- Hub nội bộ giữ bid/ask/recv-time từng venue; mọi tính z, giá đặt lệnh, mid @10s/@60s đều đọc hub.
+- Quote cũ hơn `--max-quote-age-ms` (mặc định 2 s) bị **bỏ qua**, không đặt lệnh.
+
+**Params z không lấy từ VPS:** `cmd/fitparams` chạy ở máy không bị chặn, ghi `data/signal_params.json` (median, sigma, số nến, thời điểm fit) rồi upload. `perpscan` chỉ đọc file này; VPS không gọi REST MEXC. Refit khi file > 48 h.
+
+```powershell
+go run ./cmd/fitparams -days 30 -out data/signal_params.json
+```
+
+**Bug đã sửa:** parse JSON Binance dùng tag `E` (event time) trong khi payload có `e` ("bookTicker"); encoding/json khớp không phân biệt hoa/thường nên **mọi** tick bị lỗi parse và bị bỏ im lặng. Đã thêm field `e` tường minh + unit test `TestParseCombinedBookTicker`.
+
+**Hệ quả cho Phase 2:** chân hedge spot dùng **taker REST** trên MEXC, nên Phase 2 **không thể chạy trên IP VPS này** cho tới khi REST trả `200` trở lại. Phase 0.5 (perp-only) không bị ảnh hưởng.
+
+**Đo được sau khi sửa:** feed spot ~100 msg/s, perp ~300 msg/s; z cập nhật mỗi giây; không còn lỗi 403.
+
 ---
 
 ## 8. Phase 1 — Backtest
@@ -329,7 +353,11 @@ Quy tắc:
 ## 14. Trạng thái hiện tại
 
 - Phase 0: **đạt** (lock test, 2026-11-28).
-- Phase -1: chưa chạy.
-- Phase 0.5: chưa chạy.
-- Phase 1/2/3: chưa chạy.
+- Phase -1: **xong** — 1.282 episode/30 ngày/6 coin; perp-led 27,5%, spot-led 49,8%, mixed 22,8%; không coin nào median `ratio_perp` > 0,6.
+- Phase 0.5: **đang chạy** trên VPS Tokyo (1 process, 1 port 8080, 10 coin, size $5, max 3 vị thế, 1x, cooldown 15 phút).
+  - Feed: WS-only (MEXC spot pb + Binance perp), không poll REST.
+  - Params z: `data/signal_params.json`, fit 30 ngày, sinh bởi `cmd/fitparams`.
+  - Kết quả: chưa có fill (z cao nhất ghi nhận ~1,6).
+  - Guard: `scripts/guard_phase05.py`, tự restart khi process/feed chết, tự đóng vị thế khi bất thường.
+- Phase 1/2/3: chưa chạy. Phase 2 **bị chặn** trên IP VPS này do MEXC REST 403.
 - Chưa có vị thế perp; không lệnh treo.
