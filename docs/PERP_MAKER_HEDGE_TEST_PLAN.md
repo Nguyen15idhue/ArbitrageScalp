@@ -261,6 +261,23 @@ Chỉ chạy nếu Gate 1 đạt.
 - **Gate 2 (mechanics):** 100% entry maker; leg risk <5%; spot slippage <10 bp (hoặc cap); fee đúng; log đủ; không lỗi vận hành.
 - **Không dùng Gate 2 để kết luận PnL.** 30 cặp → CI ±4,5 bp; effective n 10–15 → ±6–8 bp.
 
+### 9.1 Gộp một phần Phase 0.5 + Phase 2
+
+Dùng **cùng một runner**, hai chế độ:
+
+| Chế độ | Mục đích | Chân | Khi nào |
+|---|---|---|---|
+| `perp-only` | Quét markout perp GTX | Chỉ perp | Luôn chạy trước |
+| `--hedge` | Mechanics paired | Perp GTX + spot taker | Chỉ coin qua Gate 0.5 |
+
+Quy tắc:
+- `perp-only` chạy nhiều coin, size $5, không cần vốn spot.
+- Coin nào có markout@60s > 0 + toxicity ≥ 0 → bật `--hedge`.
+- `--hedge` chỉ 2–3 coin, tối đa 2 vị thế.
+- Web tổng hiển thị cả hai chế độ.
+- Không bật `--hedge` cho coin chưa qua Gate 0.5.
+- Phase 2 vẫn là **mechanics test**, không phải PnL gate; PnL ở Phase 3 n≥150.
+
 ---
 
 ## 10. Phase 3 — PnL gate
