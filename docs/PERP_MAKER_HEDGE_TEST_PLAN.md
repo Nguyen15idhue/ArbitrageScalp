@@ -44,6 +44,26 @@ ratio_perp = |a| / (|a| + |b|)
 - Nếu spot-led chiếm đa số → dừng plan hiện tại, không tiêu tiền.
 - Nếu perp-led → tiếp tục; ưu tiên coin perp-led.
 
+### Kết quả Phase -1 (30 ngày, 2026-11-28)
+
+| Coin | Episodes | Perp-led | Spot-led | Median ratio |
+|---|---:|---:|---:|---:|
+| ENA | 135 | 28,1% | 48,9% | 0,41 |
+| HYPE | 168 | 17,3% | 69,0% | 0,23 |
+| PUMP | 191 | 31,4% | 33,5% | 0,50 |
+| ADA | 146 | 35,6% | 42,5% | 0,50 |
+| SEI | 235 | 39,6% | 38,7% | 0,52 |
+| ORDI | 407 | 19,7% | 58,7% | 0,33 |
+| **Tổng** | **1.282** | **27,5%** | **49,8%** | **0,406** |
+
+**Gate -1: KHÔNG ĐẠT cho perp-maker vô điều kiện.** Dislocation chủ yếu **spot-led**; ENA/HYPE/ORDI càng spot-led. Không coin nào median ratio >0,6.
+
+**Quyết định:**
+- Không chạy perp maker cho mọi z≥3.
+- Chỉ test nhánh **perp-led** (`ratio_perp > 0,6`); nếu mẫu/net không đủ → dừng hoặc chuyển sang hybrid/spot-maker riêng.
+- Phase 0.5/1 phải log và tách theo `ratio_perp`; không gộp.
+- Nếu muốn trade spot-led, đó là **cấu hình khác** (maker spot), phải test riêng; không trộn vào plan này.
+
 ---
 
 ## 2. Kinh tế — ma sát đầy đủ
@@ -210,6 +230,24 @@ toxicity = markout(filled) − markout(unfilled counterfactual)
 - Xuất: net theo coin/episode, z bins, win rate, drawdown, % coin dương.
 
 **Gate 1:** trung vị net > +2 bp **ở 60 phút**; 10 phút > 0; ≥50% coin dương; CI cluster không cắt 0; DD <5%. Chỉ loại cấu hình sai, không chứng minh edge.
+
+### Kết quả Phase 1b — chỉ là cận trên (2026-11-28)
+
+| Filter | n | Mean net | Median | Win% | Coin dương |
+|---|---:|---:|---:|---:|---:|
+| baseline | 555 | +62,12 bp | +58,37 | 96,6% | 6/6 |
+| ratio>0,6 | 264 | +57,62 bp | +52,93 | 94,3% | 6/6 |
+| ratio>0,7 | 210 | +58,63 bp | +53,92 | 95,2% | 6/6 |
+| ratio>0,8 | 142 | +58,72 bp | +51,81 | 97,2% | 6/6 |
+
+**Không dùng kết quả này làm Gate 1.** Lý do:
+- Fill giả định `high 1m kế tiếp ≥ ask` → gần như luôn đúng, fill rate ~90–100%.
+- Không mô phỏng queue, time-to-fill, requote 2s.
+- Entry dùng close của nến, trong khi fill giả định ở nến sau → lệch timing.
+- Đây là **upper bound lạc quan**, đúng như critique.
+- Kết quả dương mạnh chỉ xác nhận: nếu khớp hoàn hảo, basis hội tụ đủ bù phí. Nó **không** chứng minh maker perp khớp được.
+
+**Quyết định:** không coi Phase 1b là pass; phải chuyển sang **Phase 0.5 live markout** và **Phase 1a tick-level** trước khi tin bất kỳ PnL nào.
 
 ---
 

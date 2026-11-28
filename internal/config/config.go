@@ -15,15 +15,15 @@ import (
 type Config struct {
 	Env string
 
-	MEXCAPIKey     string
-	MEXCSecret     string
-	MEXCBaseURL    string
-	MEXCWSURL      string
-	MEXCRecvWindow int
-	BinanceWSURL   string
-	BinanceAPIKey  string
-	BinanceSecret  string
-	BinanceBaseURL string
+	MEXCAPIKey        string
+	MEXCSecret        string
+	MEXCBaseURL       string
+	MEXCWSURL         string
+	MEXCRecvWindow    int
+	BinanceWSURL      string
+	BinanceAPIKey     string
+	BinanceSecret     string
+	BinanceBaseURL    string
 	BinanceRecvWindow int
 
 	Symbol       string
@@ -60,37 +60,37 @@ type Config struct {
 
 func defaults() *Config {
 	return &Config{
-		Env:              "dev",
-		MEXCBaseURL:      "https://api.mexc.com",
-		MEXCWSURL:        "wss://wbs-api.mexc.com/ws",
-		MEXCRecvWindow:   5000,
-		BinanceWSURL:     "wss://fstream.binance.com",
-		BinanceBaseURL:   "https://fapi.binance.com",
+		Env:               "dev",
+		MEXCBaseURL:       "https://api.mexc.com",
+		MEXCWSURL:         "wss://wbs-api.mexc.com/ws",
+		MEXCRecvWindow:    5000,
+		BinanceWSURL:      "wss://fstream.binance.com",
+		BinanceBaseURL:    "https://fapi.binance.com",
 		BinanceRecvWindow: 5000,
-		FundingHours:     4,
-		MinDepthUSDT:     decimal.NewFromInt(3000),
-		Mode:             "random",
-		SizeUSDT:         decimal.NewFromInt(40),
-		SizeLadder:       []decimal.Decimal{decimal.NewFromInt(30), decimal.NewFromInt(60), decimal.NewFromInt(90)},
-		IntervalMS:       2000,
-		TimeoutMS:        1500,
-		MaxCount:         200,
-		SideMode:         "alternate",
-		CloseWithMarket:  true,
-		MidOffsetsMS:     []int64{200, 1000, 2000, 5000, 10000, 30000, 60000},
-		SignalZEntry:     3.0,
-		StaleMS:          2000,
-		CloseSlippageBP:  30,
-		PriceOffsetTicks: 0,
-		PriceFraction:    0,
-		RecordSignal:     true,
-		DryRun:           true,
-		MaxNotionalUSDT:  decimal.NewFromInt(100),
-		MaxOpenOrders:    1,
-		KillFile:         "./STOP",
-		DataDir:          "./data",
-		LogDir:           "./logs",
-		WebAddr:          ":8080",
+		FundingHours:      4,
+		MinDepthUSDT:      decimal.NewFromInt(3000),
+		Mode:              "random",
+		SizeUSDT:          decimal.NewFromInt(40),
+		SizeLadder:        []decimal.Decimal{decimal.NewFromInt(30), decimal.NewFromInt(60), decimal.NewFromInt(90)},
+		IntervalMS:        2000,
+		TimeoutMS:         1500,
+		MaxCount:          200,
+		SideMode:          "alternate",
+		CloseWithMarket:   true,
+		MidOffsetsMS:      []int64{200, 1000, 2000, 5000, 10000, 30000, 60000},
+		SignalZEntry:      3.0,
+		StaleMS:           2000,
+		CloseSlippageBP:   30,
+		PriceOffsetTicks:  0,
+		PriceFraction:     0,
+		RecordSignal:      true,
+		DryRun:            true,
+		MaxNotionalUSDT:   decimal.NewFromInt(100),
+		MaxOpenOrders:     1,
+		KillFile:          "./STOP",
+		DataDir:           "./data",
+		LogDir:            "./logs",
+		WebAddr:           ":8080",
 	}
 }
 

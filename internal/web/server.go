@@ -119,7 +119,7 @@ const fmt=(x,n=2)=>(x===null||x===undefined||isNaN(x))?'—':Number(x).toFixed(n
 async function tick(){
   try{
     const s=await (await fetch('/api/summary',{cache:'no-store'})).json();
-    $('sub').textContent=(s.symbol||'')+' · '+(s.mode||'')+' · '+(s.dry_run?'DRY-RUN':'THẬT')+' · frac='+(s.price_random?'random':fmt(s.price_fraction,2))+' · '+(s.run_id||'');
+    $('sub').textContent=(s.symbol||'')+' · '+(s.mode||'')+' · '+(s.dry_run?'DRY-RUN':'THẬT')+' · z='+fmt(s.signal_z,2)+' · frac='+(s.price_random?'random':fmt(s.price_fraction,2))+' · '+(s.run_id||'');
     $('started').textContent=s.probes_started??0; $('done').textContent=s.probes_done??0;
     $('fills').textContent=s.fills??0; $('fillrate').textContent=fmt(s.fill_rate_pct,1)+'%';
     $('filldetail').textContent=(s.fills??0)+' / '+(s.probes_started??0)+' đã đặt · '+(s.fills_done??0)+' đã đủ 60s';

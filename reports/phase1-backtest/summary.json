@@ -1,0 +1,38 @@
+{
+  "days": 30,
+  "coins": [
+    "ENAUSDT",
+    "HYPEUSDT",
+    "PUMPUSDT",
+    "ADAUSDT",
+    "SEIUSDT",
+    "ORDIUSDT"
+  ],
+  "note": "fill = high 1m next >= ask (upper bound); fees 14bp; spot spread 6bp; funding included",
+  "filters": {
+    "baseline": {
+      "n": 555,
+      "mean_bp": 62.11698252246722,
+      "median_bp": 58.37008489709326,
+      "win_pct": 96.57657657657658
+    },
+    "ratio>0.6": {
+      "n": 264,
+      "mean_bp": 57.622505858777664,
+      "median_bp": 52.92666517371315,
+      "win_pct": 94.31818181818183
+    },
+    "ratio>0.7": {
+      "n": 210,
+      "mean_bp": 58.62597836851076,
+      "median_bp": 53.91688482531072,
+      "win_pct": 95.23809523809523
+    },
+    "ratio>0.8": {
+      "n": 142,
+      "mean_bp": 58.719899748290786,
+      "median_bp": 51.81096240639227,
+      "win_pct": 97.1830985915493
+    }
+  }
+}

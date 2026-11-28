@@ -1,0 +1,61 @@
+{
+  "days": 30,
+  "coins": [
+    "ENAUSDT",
+    "HYPEUSDT",
+    "PUMPUSDT",
+    "ADAUSDT",
+    "SEIUSDT",
+    "ORDIUSDT"
+  ],
+  "episodes": 1282,
+  "perp_led_pct": 27.45709828393136,
+  "spot_led_pct": 49.765990639625585,
+  "mixed_pct": 22.776911076443056,
+  "median_ratio_perp": 0.40571854690540554,
+  "verdict": "MIXED",
+  "per_coin": [
+    {
+      "coin": "ENAUSDT",
+      "bars": 43200,
+      "median_bp": -4.391743827117933,
+      "sd_bp": 12.49862861584125,
+      "episodes": 135
+    },
+    {
+      "coin": "HYPEUSDT",
+      "bars": 43200,
+      "median_bp": 0.227777586244704,
+      "sd_bp": 15.11247710979369,
+      "episodes": 168
+    },
+    {
+      "coin": "PUMPUSDT",
+      "bars": 43200,
+      "median_bp": -7.2455018566536245,
+      "sd_bp": 9.336107984725121,
+      "episodes": 191
+    },
+    {
+      "coin": "ADAUSDT",
+      "bars": 43200,
+      "median_bp": -6.544502617800152,
+      "sd_bp": 15.05163551652666,
+      "episodes": 146
+    },
+    {
+      "coin": "ORDIUSDT",
+      "bars": 43200,
+      "median_bp": -3.026634382565785,
+      "sd_bp": 26.416635264358618,
+      "episodes": 407
+    },
+    {
+      "coin": "SEIUSDT",
+      "bars": 43200,
+      "median_bp": -6.311803071744615,
+      "sd_bp": 20.031197676328365,
+      "episodes": 235
+    }
+  ]
+}
