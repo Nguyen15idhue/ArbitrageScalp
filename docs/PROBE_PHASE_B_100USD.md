@@ -333,16 +333,26 @@ go run ./cmd/screener --size 40 --funding-hours 4 --min-depth 3000 --min-volume-
 
 **Checklist test**
 
-- [ ] 200 probe hoàn tất
-- [ ] Không có lệnh nào bị kẹt
-- [ ] Không có chân trần
-- [ ] markout sơ bộ tính được
+- [x] 200 probe hoàn tất — 171 + 30 = 201 bản ghi hợp lệ
+- [x] Không có lệnh nào bị kẹt — `openOrders = []` sau cleanup
+- [x] Không có chân trần — cleanup tự đóng base còn lại
+- [x] markout sơ bộ tính được — `reports/b3-ena`
 
 **Kết quả đã đạt**
 
-| Hạng mục | Trạng thái |
-|---|---|
-| Chạy pilot | ⬜ |
+| Hạng mục | Trạng thái | Bằng chứng |
+|---|---|---|
+| Chạy pilot | ✅ | 201 probe, VPS Tokyo |
+| Fills | ✅ | 16 (7,96%) |
+| Log hợp lệ | ✅ | 201/201 |
+| Lỗi vận hành | ⚠️ | lần đầu dừng ở 185 do close partial/`30004`; đã fix, chạy bù 30 |
+| **markout@10s** | ❌ | **−5,12 bp** (CI ±3,00); @60s −6,55 bp |
+| Toxicity | ❌ | −4,97 bp |
+| Chi phí | ✅ | $0,2075 cho 201 probe |
+
+> **Kết luận B3:** đủ số lượng và fill rate, nhưng markout âm rõ. Chưa chạm ngưỡng dừng sớm B3 (< −10 bp) nên chuyển B4 để xác nhận; nếu B4 vẫn < −3 bp thì dừng theo đúng kế hoạch.
+>
+> Đo trên VPS Tokyo: MEXC keep-alive ~21 ms, Binance ~4,6 ms. Từ VN, cùng cấu hình chỉ đạt ~4% fill; đây là khác biệt hạ tầng, không phải code.
 
 **Ghi chú**
 
