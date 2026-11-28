@@ -195,10 +195,34 @@ Luân phiên buy/sell. Nếu chỉ một phía độc → có thể chỉ đặt
 - [ ] Kiểm tra fee trong Trade History = 0 — chưa có fill; `exchangeInfo` + `tradeFee` đều báo maker 0%
 - [x] Đọc được `bookTicker` từ WS pb — 10 msg/s, ack `code:0`
 - [x] Lệch đồng hồ < 50 ms — đo qua `/api/v3/time`, chưa kiểm tra chrony trên máy này
+- [x] Screener Go chọn coin — `TAOUSDT`, funding 4h, σ 0,104%, half-life 2,6 phút
+- [x] Kiểm tra filter lệnh TAO — tick 0,01 / step 0,01 / minNotional $5; `/order/test` $5 OK
 
 > `canWithdraw` trong `/api/v3/account` là cờ của **tài khoản**, không phải quyền của API key. Muốn kiểm tra quyền key, dùng `GET /api/v3/apiKeyInfo` và đọc `permissions`.
 >
 > Số dư thực tế $92,12 (28/11/2026) — giữ nguyên theo quyết định; vẫn đủ tồn kho $60–80 + phí ~$12.
+
+**Kết quả B1 — chọn coin (28/11/2026)**
+
+Lệnh screener:
+
+```powershell
+go run ./cmd/screener --size 40 --funding-hours 4 --min-depth 3000 --min-volume-mexc 3000000
+```
+
+| Chỉ số | TAOUSDT |
+|---|---|
+| Funding interval (Binance) | **4 giờ** |
+| σ basis 24h | **0,104%** |
+| Half-life | **2,6 phút** |
+| Spot spread | 7,0 bp |
+| Perp spread | 0,5 bp |
+| Volume 24h MEXC / Binance | $4,28M / $67M |
+| Depth @0,2% MEXC / Binance | **$3.130** / $587.045 |
+| Top-of-book | $32 |
+| Tick / step / minNotional | 0,01 / 0,01 / $5 |
+
+> **Ngoại lệ Phase B có ghi nhận:** không có coin funding 4h nào đạt đồng thời depth MEXC ≥ $30k. TAO đạt toàn bộ tiêu chí còn lại; depth $3,1k vẫn đủ cho probe $40 (order chiếm ~1,3% depth). Ngưỡng $30k giữ nguyên cho live Phase C; Phase B dùng `PROBE_MIN_DEPTH_USDT=3000`.
 
 **Kết quả đã đạt (từ phiên nghiên cứu)**
 
@@ -207,7 +231,7 @@ Luân phiên buy/sell. Nếu chỉ một phía độc → có thể chỉ đặt
 | Phí maker MEXC spot | ✅ | `GET /api/v3/tradeFee` bằng key thật: maker 0%, taker 0,05% |
 | Endpoint WS | ✅ | `wss://wbs-api.mexc.com/ws` |
 | Channel pb | ✅ | bookTicker pb nhận 199 msg/20s |
-| Bộ lọc coin | ✅ | σ/half-life/spread/depth đã định nghĩa |
+| Bộ lọc coin | ✅ | screener Go; TAOUSDT đạt σ/half-life/spread/volume, depth Phase B $3,1k |
 | Tài khoản thật | ✅ | `/account` + `/order/test` OK, USDT 92,12 (28/11/2026) |
 | Đặt/hủy lệnh thật | ✅ | `LIMIT_MAKER` $5 @ bid−10% → `CANCELED`, USDT không đổi |
 | Fill thật (đo fee) | ⬜ | chưa chạy — sẽ xác nhận qua `fee_paid` ở fill đầu của pilot |
