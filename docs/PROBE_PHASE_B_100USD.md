@@ -196,6 +196,10 @@ Luân phiên buy/sell. Nếu chỉ một phía độc → có thể chỉ đặt
 - [x] Đọc được `bookTicker` từ WS pb — 10 msg/s, ack `code:0`
 - [x] Lệch đồng hồ < 50 ms — đo qua `/api/v3/time`, chưa kiểm tra chrony trên máy này
 
+> `canWithdraw` trong `/api/v3/account` là cờ của **tài khoản**, không phải quyền của API key. Muốn kiểm tra quyền key, dùng `GET /api/v3/apiKeyInfo` và đọc `permissions`.
+>
+> Số dư thực tế $92,12 (28/11/2026) — giữ nguyên theo quyết định; vẫn đủ tồn kho $60–80 + phí ~$12.
+
 **Kết quả đã đạt (từ phiên nghiên cứu)**
 
 | Hạng mục | Trạng thái | Bằng chứng |
