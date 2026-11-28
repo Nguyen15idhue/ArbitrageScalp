@@ -21,6 +21,7 @@ import (
 	"github.com/Nguyen15idhue/ArbitrageScalp/internal/config"
 	"github.com/Nguyen15idhue/ArbitrageScalp/internal/journal"
 	"github.com/Nguyen15idhue/ArbitrageScalp/internal/live"
+	"github.com/Nguyen15idhue/ArbitrageScalp/internal/mexc"
 	"github.com/Nguyen15idhue/ArbitrageScalp/internal/signal"
 	"github.com/Nguyen15idhue/ArbitrageScalp/internal/store"
 	"github.com/shopspring/decimal"
@@ -72,6 +73,10 @@ type fillRow struct {
 	NetBP         float64 `json:"net_bp"`
 	NetUSDT       string  `json:"net_usdt"`
 	HedgedGrossBP float64 `json:"hedged_gross_bp"`
+	MFEBP         float64 `json:"mfe_bp"`
+	MAEBP         float64 `json:"mae_bp"`
+	TMFEms        int64   `json:"t_mfe_ms"`
+	TMAEms        int64   `json:"t_mae_ms"`
 	OrderID       int64   `json:"order_id"`
 	CloseOrdID    int64   `json:"close_order_id"`
 }
@@ -85,6 +90,7 @@ type stats struct {
 	gate  gateCfg
 	db    *store.Store
 	lifetime
+	mexcRest restHealth
 }
 
 // lifetime holds totals across runs, seeded from SQLite at startup.
@@ -92,6 +98,17 @@ type lifetime struct {
 	Fills   int     `json:"lifetime_fills"`
 	AvgNet  float64 `json:"lifetime_avg_net_bp"`
 	SumUSDT float64 `json:"lifetime_net_usdt"`
+}
+
+// restHealth is the result of the hourly MEXC REST probe. Prices never use
+// REST; this only detects that the edge has not blocked the IP again, which
+// would break refits and (later) the spot hedge.
+type restHealth struct {
+	OK        bool   `json:"ok"`
+	HTTP      int    `json:"http"`
+	LatencyMS int64  `json:"latency_ms"`
+	TSMS      int64  `json:"ts_ms"`
+	Err       string `json:"err,omitempty"`
 }
 
 // gateCfg is the entry condition. It is passed around instead of a long
@@ -109,8 +126,9 @@ type gateCfg struct {
 	// Execution controls.
 	MaxSpotSpreadBP   float64
 	MaxPerpSpreadBP   float64
-	TargetFrac        float64
+	TargetBP          float64
 	StopBP            float64
+	StopSigma         float64
 	MaxHold           time.Duration
 	MaxZoneMinutes    float64
 	MinDislocToSpread float64
@@ -279,6 +297,7 @@ func (s *stats) snapshot() map[string]any {
 			},
 		},
 		"feed":      s.hub.Health(time.Now().UnixMilli()),
+		"mexc_rest": s.mexcRest,
 		"positions": openPositions(syms),
 		"symbols":   syms,
 		"fills":     fl,
@@ -324,9 +343,11 @@ func main() {
 	quietMS := flag.Int64("quiet-report-ms", 10000, "chỉ báo lỗi stale khi vượt ngưỡng này (im lặng với coin yên ắng)")
 	maxSpotSpread := flag.Float64("max-spot-spread-bp", 25, "spread spot tối đa lúc vào lệnh (bp)")
 	maxPerpSpread := flag.Float64("max-perp-spread-bp", 15, "spread perp tối đa lúc vào lệnh (bp)")
-	targetFrac := flag.Float64("target-frac", 0.3, "chốt lời khi disloc giảm còn bao nhiêu phần so với lúc vào")
-	stopBP := flag.Float64("stop-bp", 25, "cắt lỗ khi disloc tăng thêm bao nhiêu bp")
+	targetBP := flag.Float64("target-bp", 18, "chốt lời khi giá perp giảm bao nhiêu bp so với giá bán")
+	stopBP := flag.Float64("stop-bp", 15, "cắt lỗ tối thiểu (bp); thực tế dùng max(stop-bp, stop-sigma × sigma)")
+	stopSigma := flag.Float64("stop-sigma", 1.2, "cắt lỗ theo sigma của basis")
 	maxHold := flag.Duration("max-hold", 60*time.Second, "giữ tối đa")
+	healthEvery := flag.Duration("health-interval", time.Hour, "chu kỳ kiểm tra MEXC REST (0 = tắt)")
 	maxZone := flag.Float64("max-zone-minutes", 30, "nếu coin nằm trong gate liên tục quá lâu thì coi là regime break, không vào nữa")
 	minDislocToSpread := flag.Float64("min-disloc-to-spread", 2.0, "disloc phải >= bao nhiêu lần spot spread (0 = tắt)")
 	flag.Parse()
@@ -393,6 +414,7 @@ func main() {
 
 	hub := live.NewHub()
 
+	mcRest := mexc.NewClient(cfg.MEXCBaseURL, cfg.MEXCAPIKey, cfg.MEXCSecret, cfg.MEXCRecvWindow)
 	// One MEXC spot connection and one Binance perp connection serve all coins.
 	// No REST price polling: that is what got the VPS IP blocked by MEXC's edge.
 	go func() {
@@ -429,7 +451,7 @@ func main() {
 		Cooldown: *cooldown, PerSymbol: *perSym, MaxActive: *maxActive,
 		Size: sz, KillFile: cfg.KillFile, QuietMS: *quietMS,
 		MaxSpotSpreadBP: *maxSpotSpread, MaxPerpSpreadBP: *maxPerpSpread,
-		TargetFrac: *targetFrac, StopBP: *stopBP, MaxHold: *maxHold,
+		TargetBP: *targetBP, StopBP: *stopBP, StopSigma: *stopSigma, MaxHold: *maxHold,
 		MaxZoneMinutes:    *maxZone,
 		MinDislocToSpread: *minDislocToSpread,
 	}
@@ -442,6 +464,7 @@ func main() {
 		}
 	}
 	sem := make(chan struct{}, *maxActive)
+	go healthLoop(ctx, mcRest, st, *healthEvery)
 
 	go serveDashboard(ctx, *listen, st)
 
@@ -750,7 +773,9 @@ func tryProbe(ctx context.Context, btc *binance.TradeClient, run *journal.Run, s
 		return false
 	}
 
-	probeID := fmt.Sprintf("%s-%06d", run.ID, st.fillsCount())
+	// probe_id must be unique per position: orderID is unique per order, while
+	// a fill counter is not (two coins can enter in the same millisecond).
+	probeID := fmt.Sprintf("%s-%d", run.ID, o.OrderID)
 	pos := store.Position{
 		ProbeID: probeID, RunID: run.ID, Coin: sym, TOpenMS: tFill,
 		POpen: pf.String(), Qty: fill.ExecutedQty, Notional: notional.String(),
@@ -759,14 +784,22 @@ func tryProbe(ctx context.Context, btc *binance.TradeClient, run *journal.Run, s
 	}
 	st.openPosition(pos)
 
-	// Hold: close as soon as the dislocation collapses, on a blowout stop, or at
-	// the time cap. Waiting the full window throws away spikes that revert in
-	// a few seconds, which is most of them.
-	entryDisloc := disloc
-	targetBP := math.Max(5, g.TargetFrac*entryDisloc)
-	stopBP := entryDisloc + g.StopBP
+	// Hold: exit on the perp price, not on the basis. We only hold the perp
+	// leg, so what pays is the perp falling after we sell; a basis that
+	// converges because spot moved up pays nothing here (see
+	// docs/20261129_0019_exit_policy_A_B.md).
+	//
+	// Target 18 bp. Stop scales with the coin: a fixed 15 bp is 0,4σ on DYM but
+	// 1,5σ on ELSA, so a flat number would be stopped by plain noise.
+	_, sigmaBP := sig.Stats()
+	stopBP := math.Max(g.StopBP, g.StopSigma*sigmaBP)
+	targetBP := g.TargetBP
 	deadline := tFill + g.MaxHold.Milliseconds()
 	reason := "timeout"
+
+	entryPxF, _ := pf.Float64()
+	mfe, mae := 0.0, 0.0
+	var tMFE, tMAE int64
 
 	mid10, mid60 := decimal.Zero, decimal.Zero
 	var basis10, basis60 *float64
@@ -792,15 +825,27 @@ hold:
 		case <-time.After(200 * time.Millisecond):
 		}
 
-		_, d, _, _, err := sig.Evaluate(time.Now().UnixMilli())
-		if err != nil {
+		_, _, _, pp, err := sig.Evaluate(now)
+		if err != nil || entryPxF <= 0 {
 			continue
 		}
-		if d <= targetBP {
+		midF, _ := pp.Mid().Float64()
+		if midF <= 0 {
+			continue
+		}
+		// Favorable for a SELL = price falls.
+		fav := (entryPxF - midF) / entryPxF * 10000
+		if fav > mfe {
+			mfe, tMFE = fav, now
+		}
+		if -fav > mae {
+			mae, tMAE = -fav, now
+		}
+		if fav >= targetBP {
 			reason = "target"
 			break hold
 		}
-		if d >= stopBP {
+		if -fav >= stopBP {
 			reason = "stop"
 			break hold
 		}
@@ -913,7 +958,9 @@ hold:
 		TClose: tClose, PClose: closePrice, FeePaid: entryFee, ExitFeePaid: exitFee,
 		SignalToOrderMS: latencyMS, HoldMS: tClose - tFill, ExitReason: reason, NetBP: netBP,
 		HedgedGrossBP: hedgedGrossBP,
-		BookAtPlace:   journal.BookSnapshot{Bid: spot.Bid, Ask: perp.Ask, Mid: t0mid},
+		MFEBP:         mfe, MAEBP: mae, TMFEms: tMFE, TMAEms: tMAE,
+		StopBPUsed:  stopBP,
+		BookAtPlace: journal.BookSnapshot{Bid: spot.Bid, Ask: perp.Ask, Mid: t0mid},
 	}
 	_ = run.AppendProbe(rec)
 
@@ -924,6 +971,11 @@ hold:
 	pos.FeeExit = exitFee.String()
 	pos.NetBP = netBP
 	pos.HedgedGrossBP = hedgedGrossBP
+	pos.MFEBP = mfe
+	pos.MAEBP = mae
+	pos.TMFEms = tMFE
+	pos.TMAEms = tMAE
+	pos.StopBPUsed = stopBP
 	pos.NetUSDT = netUSDT.String()
 	pos.Markout10 = mo10
 	pos.Markout60 = mo60
@@ -936,6 +988,7 @@ hold:
 		Qty: fill.ExecutedQty, TTFms: tFill - tPlace, Markout10: mo10, Markout60: mo60,
 		Fee: feeTotal.String(), Maker: maker, LatencyMS: latencyMS,
 		HoldMS: tClose - tFill, ExitReason: reason, NetBP: netBP, NetUSDT: netUSDT.String(), HedgedGrossBP: hedgedGrossBP,
+		MFEBP: mfe, MAEBP: mae, TMFEms: tMFE, TMAEms: tMAE,
 		OrderID: o.OrderID, CloseOrdID: closeOrderID})
 	return true
 }
@@ -970,7 +1023,49 @@ func (s *stats) fillsCount() int {
 	return len(s.fills)
 }
 
-// logAttempt persists one order attempt (filled, missed or rejected).
+// setHealth records the latest MEXC REST probe result.
+func (s *stats) setHealth(h restHealth) {
+	s.mu.Lock()
+	s.mexcRest = h
+	s.mu.Unlock()
+}
+
+// healthLoop probes MEXC REST once per interval. One request per hour cannot
+// trigger the edge block, and it tells us early if the IP is blocked again.
+func healthLoop(ctx context.Context, mc *mexc.Client, st *stats, every time.Duration) {
+	check := func() {
+		t0 := time.Now()
+		_, err := mc.ServerTime(ctx)
+		h := restHealth{HTTP: 200, LatencyMS: time.Since(t0).Milliseconds(), TSMS: time.Now().UnixMilli()}
+		if err != nil {
+			h.OK = false
+			h.Err = err.Error()
+			var apiErr *mexc.APIError
+			if errors.As(err, &apiErr) {
+				h.HTTP = apiErr.HTTPStatus
+			}
+			fmt.Printf("%s MEXC REST lỗi: %s\n", time.Now().UTC().Format("15:04:05"), h.Err)
+		} else {
+			h.OK = true
+		}
+		st.setHealth(h)
+	}
+	check()
+	if every <= 0 {
+		return
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			check()
+		}
+	}
+}
+
 func (s *stats) logAttempt(a store.Attempt) {
 	if s.db == nil {
 		return

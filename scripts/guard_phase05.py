@@ -147,7 +147,7 @@ def restart() -> None:
            "--max-active", MAX_ACTIVE, "--cooldown", COOLDOWN,
            "--max-spot-spread-bp", "25", "--max-perp-spread-bp", "15",
            "--min-disloc-to-spread", "2",
-           "--target-frac", "0.3", "--stop-bp", "25", "--max-hold", "60s",
+           "--target-bp", "18", "--stop-bp", "15", "--stop-sigma", "1.2", "--max-hold", "60s",
            "--max-zone-minutes", "30",
            "--params", "data/signal_params.json", "--listen", ":8080"]
     for k, v in GATE.items():

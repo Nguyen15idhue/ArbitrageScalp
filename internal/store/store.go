@@ -50,6 +50,11 @@ type Position struct {
 	FeeExit       string
 	NetBP         float64
 	HedgedGrossBP float64
+	MFEBP         float64
+	MAEBP         float64
+	TMFEms        int64
+	TMAEms        int64
+	StopBPUsed    float64
 	NetUSDT       string
 	Markout10     float64
 	Markout60     float64
@@ -101,6 +106,11 @@ CREATE TABLE IF NOT EXISTS positions (
   fee_exit_usdt  TEXT DEFAULT '0',
   net_bp         REAL,
   hedged_gross_bp REAL,
+  mfe_bp         REAL,
+  mae_bp         REAL,
+  t_mfe_ms       INTEGER,
+  t_mae_ms       INTEGER,
+  stop_bp_used   REAL,
   net_usdt       TEXT,
   markout_10_bp  REAL,
   markout_60_bp  REAL,
@@ -133,6 +143,11 @@ func Open(path string) (*Store, error) {
 	// Additive migrations for databases created by an older build.
 	migrations := []string{
 		`ALTER TABLE positions ADD COLUMN hedged_gross_bp REAL`,
+		`ALTER TABLE positions ADD COLUMN mfe_bp REAL`,
+		`ALTER TABLE positions ADD COLUMN mae_bp REAL`,
+		`ALTER TABLE positions ADD COLUMN t_mfe_ms INTEGER`,
+		`ALTER TABLE positions ADD COLUMN t_mae_ms INTEGER`,
+		`ALTER TABLE positions ADD COLUMN stop_bp_used REAL`,
 	}
 	for _, m := range migrations {
 		if _, err := db.Exec(m); err != nil && !strings.Contains(err.Error(), "duplicate column") {
@@ -169,7 +184,7 @@ func (s *Store) OpenPosition(p Position) error {
 		maker = 1
 	}
 	_, err := s.db.Exec(
-		`INSERT OR REPLACE INTO positions(
+		`INSERT INTO positions(
 		   probe_id, run_id, coin, t_open_ms, p_open, qty, notional_usdt, z, disloc_bp,
 		   order_id, status, fee_entry_usdt, latency_ms, maker)
 		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -184,9 +199,11 @@ func (s *Store) ClosePosition(p Position) error {
 		`UPDATE positions SET
 		   status='closed', t_close_ms=?, p_close=?, close_order_id=?,
 		   fee_entry_usdt=?, fee_exit_usdt=?, net_bp=?, net_usdt=?, hedged_gross_bp=?,
+		   mfe_bp=?, mae_bp=?, t_mfe_ms=?, t_mae_ms=?, stop_bp_used=?,
 		   markout_10_bp=?, markout_60_bp=?, ttf_ms=?, hold_ms=?, exit_reason=?
 		 WHERE probe_id=?`,
 		p.TCloseMS, p.PClose, p.CloseOrder, p.FeeEntry, p.FeeExit, p.NetBP, p.NetUSDT, p.HedgedGrossBP,
+		p.MFEBP, p.MAEBP, p.TMFEms, p.TMAEms, p.StopBPUsed,
 		p.Markout10, p.Markout60, p.TTFms, p.HoldMS, p.ExitReason, p.ProbeID)
 	return err
 }
@@ -198,9 +215,10 @@ func (s *Store) RecentClosed(limit int) ([]Position, error) {
 	}
 	rows, err := s.db.Query(
 		`SELECT probe_id, run_id, coin, t_open_ms, p_open, qty, notional_usdt, z, disloc_bp,
-		        order_id, status, t_close_ms, COALESCE(p_close,''), COALESCE(close_order_id,0),
+		        COALESCE(order_id,0), status, COALESCE(t_close_ms,0), COALESCE(p_close,''), COALESCE(close_order_id,0),
 		        COALESCE(fee_entry_usdt,'0'), COALESCE(fee_exit_usdt,'0'),
 		        COALESCE(net_bp,0), COALESCE(net_usdt,'0'), COALESCE(hedged_gross_bp,0),
+		        COALESCE(mfe_bp,0), COALESCE(mae_bp,0), COALESCE(t_mfe_ms,0), COALESCE(t_mae_ms,0), COALESCE(stop_bp_used,0),
 		        COALESCE(markout_10_bp,0), COALESCE(markout_60_bp,0),
 		        COALESCE(ttf_ms,0), COALESCE(hold_ms,0), COALESCE(latency_ms,0),
 		        COALESCE(exit_reason,''), COALESCE(maker,0)
@@ -216,9 +234,11 @@ func (s *Store) RecentClosed(limit int) ([]Position, error) {
 		if err := rows.Scan(&p.ProbeID, &p.RunID, &p.Coin, &p.TOpenMS, &p.POpen, &p.Qty, &p.Notional,
 			&p.Z, &p.DislocBP, &p.OrderID, &p.Status, &p.TCloseMS, &p.PClose, &p.CloseOrder,
 			&p.FeeEntry, &p.FeeExit, &p.NetBP, &p.NetUSDT, &p.HedgedGrossBP,
+			&p.MFEBP, &p.MAEBP, &p.TMFEms, &p.TMAEms, &p.StopBPUsed,
 			&p.Markout10, &p.Markout60, &p.TTFms, &p.HoldMS, &p.LatencyMS,
 			&p.ExitReason, &maker); err != nil {
-			return nil, err
+			// One malformed historical row must not wipe the whole view.
+			continue
 		}
 		p.Maker = maker == 1
 		out = append(out, p)

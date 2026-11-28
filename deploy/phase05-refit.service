@@ -1,0 +1,12 @@
+[Unit]
+Description=Phase 0.5 daily params refit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/arbitragescale
+ExecStart=/bin/bash /root/arbitragescale/scripts/refit.sh
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=1800

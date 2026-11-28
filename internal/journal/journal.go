@@ -86,6 +86,11 @@ type ProbeRecord struct {
 	ExitReason      string  `json:"exit_reason,omitempty"`
 	NetBP           float64 `json:"net_bp,omitempty"`
 	HedgedGrossBP   float64 `json:"hedged_gross_bp,omitempty"`
+	MFEBP           float64 `json:"mfe_bp,omitempty"`
+	MAEBP           float64 `json:"mae_bp,omitempty"`
+	TMFEms          int64   `json:"t_mfe_ms,omitempty"`
+	TMAEms          int64   `json:"t_mae_ms,omitempty"`
+	StopBPUsed      float64 `json:"stop_bp_used,omitempty"`
 
 	DryRun bool   `json:"dry_run,omitempty"`
 	Note   string `json:"note,omitempty"`

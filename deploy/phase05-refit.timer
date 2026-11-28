@@ -1,0 +1,10 @@
+[Unit]
+Description=Phase 0.5 daily params refit at 04:00 UTC
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 UTC
+Persistent=true
+RandomizedDelaySec=600
+
+[Install]
+WantedBy=timers.target
