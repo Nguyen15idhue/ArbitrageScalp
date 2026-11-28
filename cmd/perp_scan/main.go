@@ -1018,11 +1018,13 @@ func (s *stats) seedFromStore(limit int) {
 	}
 	for i := len(rows) - 1; i >= 0; i-- {
 		p := rows[i]
+		feeEntry, _ := decimal.NewFromString(p.FeeEntry)
+		feeExit, _ := decimal.NewFromString(p.FeeExit)
 		s.fills = append(s.fills, fillRow{
 			Time: p.TCloseMS, Symbol: p.Coin, Z: p.Z, DislocBP: p.DislocBP,
 			PFill: p.POpen, Qty: p.Qty, TTFms: p.TTFms,
 			Markout10: p.Markout10, Markout60: p.Markout60,
-			Fee: p.FeeEntry + p.FeeExit, Maker: p.Maker,
+			Fee: feeEntry.Add(feeExit).String(), Maker: p.Maker,
 			LatencyMS: p.LatencyMS, HoldMS: p.HoldMS, ExitReason: p.ExitReason,
 			NetBP: p.NetBP, NetUSDT: p.NetUSDT, OrderID: p.OrderID, CloseOrdID: p.CloseOrder,
 		})
