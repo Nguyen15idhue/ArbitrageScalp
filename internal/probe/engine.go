@@ -290,14 +290,14 @@ func (e *Engine) checkBalance(ctx context.Context, size decimal.Decimal, side st
 		_ = e.run.AppendEvent("info", "balance_base", "Số dư base", map[string]any{
 			"asset": e.baseAsset, "free": free.String(), "value_usdt": free.Mul(mid).String(),
 		})
-		if free.Mul(mid).LessThan(size.Add(decimal.NewFromInt(1))) {
+		if free.Mul(mid).LessThan(size.Add(decimal.NewFromInt(2))) {
 			return fmt.Errorf("%s free %s (~%s USDT) < size %s", e.baseAsset, free, free.Mul(mid), size)
 		}
 		return nil
 	}
 	free := acc.Free("USDT")
 	_ = e.run.AppendEvent("info", "balance", "Số dư USDT", map[string]any{"free": free.String()})
-	if free.LessThan(size.Add(decimal.NewFromInt(1))) {
+	if free.LessThan(size.Add(decimal.NewFromInt(2))) {
 		return fmt.Errorf("USDT free %s < size %s + đệm", free, size)
 	}
 	return nil
@@ -413,6 +413,12 @@ func (e *Engine) executeProbe(ctx context.Context, idx int, side string, size de
 		return rec, false, nil
 	}
 
+	if orders, err := e.mc.OpenOrders(ctx, e.cfg.Symbol); err == nil {
+		for _, o := range orders {
+			_, _ = e.mc.CancelOrder(ctx, e.cfg.Symbol, o.OrderID, "")
+		}
+	}
+
 	req := mexc.OrderRequest{
 		Symbol: e.cfg.Symbol, Side: side, Type: "LIMIT_MAKER",
 		Quantity:         formatDec(qty, e.filter.QtyDecimals),
@@ -498,53 +504,112 @@ func (e *Engine) executeProbe(ctx context.Context, idx int, side string, size de
 		return rec, false, nil
 	}
 
-	closeOrder, err := e.mc.PlaceOrder(ctx, mexc.OrderRequest{
-		Symbol: e.cfg.Symbol, Side: closeSide, Type: "MARKET",
-		Quantity:         formatDec(closeQty, e.filter.QtyDecimals),
-		NewClientOrderID: fmt.Sprintf("pc-%d-%06d", time.Now().UnixNano()/1e6, idx),
-	})
-	if err != nil {
-		if cerr := e.retryClose(ctx, closeQty, closeSide, idx); cerr != nil {
-			return rec, true, fmt.Errorf("đóng market thất bại: %w", cerr)
+	closeIDs := []string{}
+	totalExec := decimal.Zero
+	totalQuote := decimal.Zero
+	remaining := closeQty
+	for attempt := 0; attempt < 4 && remaining.GreaterThan(decimal.Zero); attempt++ {
+		if remaining.Mul(refPrice).LessThan(e.filter.MinNotional) {
+			break
 		}
-		closeOrder = nil
-	}
-	if closeOrder != nil {
-		if !isFilled(closeOrder) {
-			co, err := e.waitFill(ctx, closeOrder.OrderID, 2*time.Second)
-			if err != nil || co == nil {
-				if cerr := e.retryClose(ctx, closeQty, closeSide, idx); cerr != nil {
-					return rec, true, fmt.Errorf("đóng market không xác nhận: %w", cerr)
+		co, err := e.mc.PlaceOrder(ctx, mexc.OrderRequest{
+			Symbol: e.cfg.Symbol, Side: closeSide, Type: "MARKET",
+			Quantity:         formatDec(remaining, e.filter.QtyDecimals),
+			NewClientOrderID: fmt.Sprintf("pc-%d-%06d-%d", time.Now().UnixNano()/1e6, idx, attempt),
+		})
+		if err != nil {
+			if attempt < 3 {
+				time.Sleep(300 * time.Millisecond)
+				continue
+			}
+			return rec, true, fmt.Errorf("đóng market thất bại: %w", err)
+		}
+		closeIDs = append(closeIDs, co.OrderID)
+		done, werr := e.waitFilledQty(ctx, co.OrderID, remaining, 3*time.Second)
+		if done == nil {
+			return rec, true, fmt.Errorf("đóng market không xác nhận: %w", werr)
+		}
+		ex := done.Executed()
+		if ex.GreaterThan(remaining) {
+			ex = remaining
+		}
+		if ex.GreaterThan(decimal.Zero) {
+			avg := done.AvgPrice()
+			if avg.IsZero() {
+				avg = refPrice
+			}
+			totalExec = totalExec.Add(ex)
+			totalQuote = totalQuote.Add(avg.Mul(ex))
+			rec.TClose = time.Now().UnixMilli()
+			remaining = remaining.Sub(ex)
+		}
+		if remaining.GreaterThan(decimal.Zero) && strings.EqualFold(done.Status, "PARTIALLY_FILLED") {
+			_, _ = e.cancelWithRetry(ctx, done.OrderID)
+		}
+		if closeSide == "SELL" {
+			if free, ferr := e.freeBase(ctx); ferr == nil {
+				rem := free.Sub(e.startBase)
+				if rem.LessThanOrEqual(e.filter.QtyStep) {
+					remaining = decimal.Zero
+				} else {
+					remaining = rem
 				}
-			} else {
-				closeOrder = co
 			}
+		}
+		if ex.IsZero() {
+			time.Sleep(300 * time.Millisecond)
 		}
 	}
-	if closeOrder != nil {
-		rec.TClose = time.Now().UnixMilli()
-		rec.PClose = closeOrder.AvgPrice()
-		if rec.PClose.IsZero() {
-			if closeSide == "SELL" {
-				rec.PClose = bt.Bid
-			} else {
-				rec.PClose = bt.Ask
-			}
-		}
+	if totalExec.GreaterThan(decimal.Zero) {
+		rec.PClose = totalQuote.Div(totalExec)
 	} else {
 		rec.TClose = time.Now().UnixMilli()
-		rec.PClose = bt.Ask
 		if closeSide == "SELL" {
 			rec.PClose = bt.Bid
+		} else {
+			rec.PClose = bt.Ask
 		}
 	}
-	rec.FeePaid = e.sumFees(ctx, order.OrderID)
+	rec.FeePaid = e.sumFees(ctx, append([]string{order.OrderID}, closeIDs...)...)
 	if midClose, _, ok := e.book.MidAt(rec.TClose); ok {
-		rec.SlippageCostUSDT = midClose.Sub(rec.PClose).Abs().Mul(closeQty)
+		rec.SlippageCostUSDT = midClose.Sub(rec.PClose).Abs().Mul(totalExec)
 	}
 	rec.CloseCostBP = e.closeCostBP(rec, closeSide)
+	if free, err := e.freeBase(ctx); err == nil {
+		excess := free.Sub(e.startBase)
+		if excess.GreaterThan(e.filter.QtyStep) && excess.Mul(bt.Bid).GreaterThanOrEqual(e.filter.MinNotional) {
+			return rec, true, fmt.Errorf("đóng chưa hết: base free %s > start %s", free, e.startBase)
+		}
+	}
 	e.activeOrderID = ""
 	return rec, false, nil
+}
+
+func (e *Engine) waitFilledQty(ctx context.Context, orderID string, qty decimal.Decimal, timeout time.Duration) (*mexc.Order, error) {
+	deadline := time.Now().Add(timeout)
+	var last *mexc.Order
+	var lastErr error
+	for time.Now().Before(deadline) {
+		if !sleepCtx(ctx, 100*time.Millisecond) {
+			return nil, ctx.Err()
+		}
+		o, err := e.mc.GetOrder(ctx, e.cfg.Symbol, orderID, "")
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		last = o
+		if o.Executed().GreaterThanOrEqual(qty) || strings.EqualFold(o.Status, "FILLED") {
+			return o, nil
+		}
+		if strings.EqualFold(o.Status, "CANCELED") || strings.EqualFold(o.Status, "EXPIRED") {
+			return o, nil
+		}
+	}
+	if last != nil {
+		return last, nil
+	}
+	return nil, lastErr
 }
 
 func (e *Engine) waitFill(ctx context.Context, orderID string, timeout time.Duration) (*mexc.Order, error) {
@@ -606,14 +671,21 @@ func (e *Engine) retryClose(ctx context.Context, qty decimal.Decimal, side strin
 				return nil
 			}
 			co, werr := e.waitFill(ctx, o.OrderID, 2*time.Second)
-			if werr == nil && co != nil {
+			if werr == nil && co != nil && isFilled(co) {
 				return nil
 			}
-			lastErr = werr
+			if werr == nil {
+				lastErr = fmt.Errorf("lệnh đóng không khớp")
+			} else {
+				lastErr = werr
+			}
 			continue
 		}
 		lastErr = err
 		time.Sleep(300 * time.Millisecond)
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("đóng market thất bại")
 	}
 	return lastErr
 }
