@@ -1,227 +1,244 @@
 # KẾ HOẠCH TEST — PERP MAKER + SPOT TAKER HEDGE
 
-**Bản chốt** — cập nhật 2026-11-28.
+**Bản chốt v2** — cập nhật 2026-11-28, sau review dislocation/adverse selection/power.
 
-Mục tiêu: kiểm chứng cấu hình **Binance perp GTX maker trước + MEXC spot taker hedge**, chỉ vào khi **z ≥ 3**. Giữ 100% entry perp là maker; spot taker là chi phí hedge chấp nhận.
-
----
-
-## 0. Quyết định chốt
-
-- **Đảo chân maker:** maker ở **Binance perp**, taker ở **MEXC spot**.
-- **Không** tiếp tục maker spot MEXC + taker perp: backtest âm.
-- Chỉ vào khi **z ≥ 3**; thoát khi **z ≤ 0** hoặc max hold.
-- **Không test 1 coin.** Universe 15–40 coin đạt lọc; ENA chỉ là baseline.
-- **Tối đa 2 vị thế đồng thời** giai đoạn micro; mỗi coin cooldown 30–60 phút.
-- Signal live dùng **WebSocket**; REST chỉ dùng cho lịch sử, universe, depth và đặt lệnh.
-- Funding 4h chỉ là lựa chọn cho test nhanh; live dùng 4h/8h tùy coin, luôn tránh ±3 phút quanh funding.
-- Mọi kết luận phải gom theo **episode**, không đếm 40 coin là 40 mẫu độc lập.
+Mục tiêu: kiểm chứng **Binance perp GTX maker trước + MEXC spot taker hedge**, chỉ vào khi **z ≥ 3**. Giữ 100% entry perp là maker; spot taker là chi phí hedge.
 
 ---
 
-## 1. Nguyên tắc khóa maker
+## 0. Các điểm phải sửa so với bản trước
 
-### 1.1 Perp entry
-- Chỉ `LIMIT` + `timeInForce=GTX` (post-only).
+| # | Điểm | Trạng thái |
+|---|---|---|
+| 1 | Phải xác định dislocation do **perp-led hay spot-led** trước khi chọn chân maker | ✅ Thêm Phase -1 |
+| 2 | Lý do đảo chân là **leg risk 64%**, không phải "maker spot MEXC âm do venue" | ✅ Sửa lý do |
+| 3 | Chi phí thiếu **spot spread 5–7 bp**; cần cộng vào | ✅ Sửa bảng phí |
+| 4 | Backtest 1m `high >= ask` cho fill ~90–100%, không mô phỏng queue/2s | ✅ Thêm Phase 1a tick-level |
+| 5 | Chưa đo **adverse selection chân perp tại z≥3** | ✅ Thêm Phase 0.5 |
+| 6 | Gate 2 30 cặp không đủ power để kết luận PnL | ✅ Đổi Gate 2 thành mechanics; PnL ở Phase 3 n≥150 |
+| 7 | Cooldown 30–60 phút quá bảo thủ so với half-life 3 phút | ✅ Hạ 15–20 phút khi đo |
+| 8 | Thiếu basis stop, partial fill, idempotency, guard, depth realtime, chọn tín hiệu, MAD | ✅ Bổ sung §5 |
+
+**Điểm cần chỉnh trong critique:** Step 0 cho thấy ~60–70% markout âm đến từ **giá đặt f=0,95** (`fill_edge` âm), không phải toàn bộ do venue. Vì vậy không được kết luận "MEXC spot độc" chỉ từ B3.
+
+---
+
+## 1. Phase -1 — Phân rã dislocation (miễn phí, trước mọi thứ)
+
+Với mỗi episode z ≥ 3:
+
+```
+Δln(basis) ≈ Δln(perp) − Δln(spot)
+a = Δln(perp) trong 10 phút trước khi z vượt 3
+b = Δln(spot) trong cùng cửa sổ
+ratio_perp = |a| / (|a| + |b|)
+```
+
+| Kết quả | Kết luận |
+|---|---|
+| `ratio_perp > 60–70%` | **Perp-led** → plan hiện tại đúng chân |
+| `ratio_perp < 40%` | **Spot-led** → maker perp sai chân; phải đảo lại hoặc lọc universe |
+| 40–60% | Hỗn hợp; cần tách theo coin/giờ |
+
+- Chạy trên 30 ngày dữ liệu đã có, 3–5 coin đầu.
+- Nếu spot-led chiếm đa số → dừng plan hiện tại, không tiêu tiền.
+- Nếu perp-led → tiếp tục; ưu tiên coin perp-led.
+
+---
+
+## 2. Kinh tế — ma sát đầy đủ
+
+Giả định ENA-like: spot spread 5–7 bp, perp spread 1,7 bp, size $10.
+
+| Khoản | bp |
+|---|---:|
+| Perp maker entry fee | −2,0 |
+| Perp maker exit fee | −2,0 |
+| Perp spread (bán ask, mua bid) | +1,7 |
+| Spot taker entry fee | −5,0 |
+| Spot taker exit fee | −5,0 |
+| **Spot spread (mua ask, bán bid)** | **−6,0** |
+| **Tổng ma sát** | **≈ −18,3** |
+
+Gross capture Step 1:
+
+| z | 10 phút | 60 phút |
+|---|---:|---:|
+| 3–4 | +18,5 bp | +30,0 bp |
+| ≥4 | +32,6 bp | +50,0 bp |
+
+**Net kỳ vọng:**
+
+| Trường hợp | 10 phút | 60 phút |
+|---|---:|---:|
+| z3–4, exit perp maker | **+0,2 bp** | **+11,7 bp** |
+| z3–4, exit perp taker fallback | −2,8 bp | +8,7 bp |
+| z≥4, exit maker | +14,3 bp | +31,7 bp |
+
+- 10 phút gần như hòa; **60 phút mới có đệm**.
+- Gate 1 +2 bp rất dễ đạt ở 60 phút; vì vậy Gate 1 chỉ để **loại cấu hình sai rõ**, không chứng minh edge.
+- Không được bỏ spot spread khỏi backtest.
+
+---
+
+## 3. Khóa maker
+
+- Perp entry chỉ `LIMIT` + `timeInForce=GTX`.
 - Cấm `MARKET`/`LIMIT` thường cho entry perp.
-- Giá đặt = best ask hiện tại; không đặt cao hơn ask.
-- Nếu reject `-5022`: hủy, **không retry bằng taker**; chỉ requote tại ask mới, tối đa 3 lần.
-- Sau khi đặt: yêu cầu `status=NEW`, `executedQty=0`.
-- Sau khi khớp: `/fapi/v1/userTrades` phải trả `maker=true`, commission = 0,0002.
-- Nếu `maker=false` hoặc commission 0,0005 → kill switch, đóng vị thế, dừng test.
-
-### 1.2 Spot hedge
-- Chỉ mua spot **sau khi perp maker khớp**.
-- Dùng IOC limit tại ask + slippage cap 10 bp, hoặc market nếu depth đủ.
-- Ghi riêng phí taker 0,05% và slippage.
-- Spot hedge fail → retry 2 lần; vẫn fail → đóng perp market, dừng cặp.
-
-### 1.3 Exit
-- Perp exit: GTX maker trước.
-- Không khớp sau 2s → hủy, requote tối đa 3 lần.
-- Sau 3 lần → taker fallback, ghi `exit_perp_mode=taker_fallback`.
-- Spot exit: taker trong giai đoạn test.
-- Không bao giờ để perp **entry** thành taker; fallback chỉ ở exit.
+- Reject `-5022`: hủy, **không retry taker**; requote tối đa 3 lần tại ask mới.
+- Sau đặt: `status=NEW`, `executedQty=0`.
+- Sau khớp: `/fapi/v1/userTrades` phải `maker=true`, commission 0,0002.
+- Nếu `maker=false` hoặc fee 0,0005 → kill switch, đóng vị thế.
+- Spot hedge sau khi perp khớp; dùng IOC nếu MEXC hỗ trợ, nếu không dùng market với slippage cap.
+- Exit perp: GTX trước, fallback taker sau 3 lần; spot exit taker giai đoạn test.
+- **Partial fill:** hedge đúng `executedQty`, round step, log `is_partial`.
+- **Idempotency:** `newClientOrderId`; timeout thì query order trước, không retry mù.
+- **Guard:** mọi lệnh qua `SAFETY_DRY_RUN`, `SAFETY_MAX_NOTIONAL`, file `STOP`.
 
 ---
 
-## 2. Universe & bộ lọc
+## 4. Universe & signal scanner
 
-Nguồn: giao nhau MEXC spot ∩ Binance USDⓈ-M perp. Thiết kế ghi nhận 465 coin; dự kiến 15–40 coin đạt lọc.
+### 4.1 Universe
+Giao MEXC spot ∩ Binance perp; lọc 15–40 coin:
 
 | Tiêu chí | Ngưỡng |
 |---|---|
-| Status | trading cả 2 sàn |
-| Volume Binance perp 24h | ≥ $3–5M |
-| Volume MEXC spot 24h | ≥ $0.5–1M |
+| Volume perp 24h | ≥ $3–5M |
+| Volume spot MEXC 24h | ≥ $0.5–1M |
 | Spot spread | ≤ 10 bp |
 | Perp spread | ≤ 5 bp |
-| Top-of-book | ≥ 10–20× size lệnh |
-| Depth @0.2% MEXC | ≥ 20–50× size lệnh |
+| Top-of-book | ≥ 10–20× size |
+| Depth @0.2% MEXC | ≥ 20–50× size |
 | σ basis 24h | ≥ 0.10% |
 | Half-life | ≥ 1 phút |
-| Lịch sử | ≥ 24h dữ liệu |
+| Lịch sử | ≥ 24h |
 | Loại trừ | stablecoin, token đòn bẩy, coin mới < 7 ngày, funding cực đoan |
 
-Với size test $5–10, có thể hạ depth xuống $2–5k; nếu depth < 10× size thì bỏ.
+Không chọn coin theo kết quả đẹp.
 
-**Không chọn coin theo kết quả đẹp.** Chốt filter trước; backtest tất cả coin đạt filter.
-
----
-
-## 3. Kiến trúc dữ liệu: REST vs WebSocket
-
-| Việc | Công cụ | Tần suất |
-|---|---|---|
-| Bootstrap 1.440 nến 1m | REST `/klines` | 1 lần lúc khởi động |
-| Refresh lịch sử/median/σ | REST + local | 15–30 phút |
-| Giá spot/perp realtime | **WebSocket bookTicker** | 100 ms |
-| Tính basis/z live | Local từ WS | mỗi 100–500 ms |
-| Cập nhật cửa sổ 1.440 phút | Local khi nến 1m đóng | mỗi 1 phút |
-| Universe/depth/spread | REST | 5–15 phút |
-| Đặt/hủy lệnh | REST | khi có sự kiện |
-
-**Không** gọi REST mỗi phút cho từng coin. “Mỗi phút” là nhịp cập nhật cửa sổ thống kê, không phải nhịp lấy giá.
-
-Giới hạn kết nối:
-- MEXC spot WS: tối đa 30 stream/connection → 15–40 coin cần 2 connection.
-- Binance perp WS: 1 combined connection cho nhiều coin.
-- Reconnect + resubscribe tự động; phát hiện stale > 2s.
-
----
-
-## 4. Signal scanner
-
+### 4.2 Signal
 ```
 b_mid(t) = perp_mid(t) / spot_mid(t) − 1
 z(t)     = (b_mid(t) − median_1440) / σ_1440
 ```
 
-- `median_1440`, `σ_1440` tính từ 1.440 nến 1m gần nhất.
-- `b_mid(t)` lấy từ WS cùng thời điểm hai sàn (VPS Tokyo).
-- Cửa sổ cập nhật khi nến 1m đóng; có thể recompute mỗi 1–5 phút.
-- Chỉ vào khi `z ≥ 3` **và** spread/depth tại thời điểm đó vẫn đạt.
-- Nếu σ quá nhỏ hoặc dữ liệu stale → bỏ qua.
+- 1.440 nến 1m; dùng **MAD** thay stdev nếu phân phối fat-tail.
+- Loại H phút gần nhất khỏi cửa sổ nếu spike đang xét làm nhiễm σ.
+- `b_mid` live từ **WebSocket** spot + perp.
+- z tính mỗi 100–500ms; median/σ cập nhật khi nến 1m đóng.
+- REST chỉ:
+  - bootstrap 1.440 nến,
+  - refresh universe/depth 5–15 phút,
+  - đặt/hủy lệnh.
+- Không gọi REST mỗi phút cho từng coin.
 
-### Chống tương quan
-- Gom các tín hiệu z≥3 trong cùng 15–30 phút thành **một episode**.
-- Thống kê cluster theo episode/giờ/ngày; bootstrap block.
-- Không đếm 10 coin cùng spike là 10 mẫu độc lập.
+### 4.3 Chọn tín hiệu
+- Tối đa 2 vị thế đồng thời.
+- Nếu nhiều tín hiệu: chọn z cao nhất; tie-break theo coin id.
+- Cooldown **15–20 phút/coin** khi đo (half-life 3 phút).
+- Gom episode 15–30 phút; cluster bootstrap.
 
 ---
 
-## 5. Vốn, size, số vị thế
+## 5. An toàn & vận hành
 
-| Mức | Spot dùng | Margin perp 2x | Tổng rủi ro |
-|---|---:|---:|---:|
-| 1 cặp $10 | $10 | $5 | $15 |
-| 2 cặp $10 | $20 | $10 | $30 |
-| 3 cặp $10 | $30 | $15 | $45 |
-
-- Giai đoạn micro: **tối đa 2 cặp đồng thời**, size $5–10.
-- Mỗi coin cooldown 30–60 phút sau khi đóng.
-- Leverage perp **2x cross**; margin ratio < 20%.
-- Không chạy 10 coin cùng lúc dù tín hiệu nhiều.
+1. **Basis stop:** dừng nếu z ≥ 6 hoặc basis tăng thêm ≥ 50 bp từ entry; max loss/lệnh.
+2. **Leverage:** test dùng **1x** hoặc margin đủ; 2x chỉ sau khi pass. 2x cross $5 cho $10 notional dễ liquidate khi squeeze.
+3. **Partial fill:** hedge theo `executedQty`; không hedge full size.
+4. **Idempotency:** query order trước khi retry; không retry POST mù.
+5. **Guard:** DRY_RUN, max notional, STOP file.
+6. **Depth realtime:** check depth ngay trước hedge; fail → đóng perp market.
+7. **Chọn tín hiệu:** rule cố định, không chọn theo PnL.
+8. **MAD/σ:** dùng MAD, loại spike gần nhất.
+9. **IOC MEXC:** xác nhận Phase 0; nếu không hỗ trợ → market với slippage cap.
+10. **36% GTX fill:** nguồn Step 2, REST aggTrades 1s, random z, **upper bound**; không phải z≥3.
 
 ---
 
 ## 6. Phase 0 — Hạ tầng + lock test
 
-### 6.1 Hạ tầng
-- Binance futures: `canTrade=true`, USDT ≥ $20, leverage 2x.
-- MEXC spot: USDT ≥ $20, không lệnh mở.
+- Binance: canTrade, USDT ≥ $20, leverage test 1x/2x, clock < 50 ms.
+- MEXC: USDT ≥ $20, không lệnh mở.
 - Fee: perp maker 0,02%, taker 0,05%; spot taker 0,05%.
-- Clock lệch < 50 ms cả hai sàn.
-- Web monitor mở.
+- Lock test:
+  1. 10 GTX SELL tại ask, kiểm tra NEW/0, hủy.
+  2. GTX crossing → reject `-5022`, không fill.
+  3. GTX tại ask, chờ 2s; nếu khớp audit `maker=true`, fee 0,02%; đóng.
+  4. Không lệnh treo, không vị thế.
+- **Kiểm tra MEXC IOC** có hỗ trợ không; ghi rõ fallback.
+- **Gate 0:** 100% entry maker/reject; 0 taker; 0 lệnh treo.
 
-### 6.2 Lock test (không giữ vị thế)
-1. Đặt 10 GTX SELL tại best ask, size $5; kiểm tra `NEW`, `executedQty=0`; hủy.
-2. Đặt 1 GTX SELL giá thấp hơn best bid; kỳ vọng reject `-5022`, không fill.
-3. Đặt 1 GTX SELL tại ask, chờ tối đa 2s:
-   - Nếu khớp: kiểm tra `maker=true`, fee 0,02%; đóng vị thế.
-   - Nếu không: hủy; không taker.
-4. Kiểm tra không lệnh treo, không vị thế.
-
-**Gate 0:** 100% entry maker hoặc reject; 0 taker; 0 lệnh treo.
-
-### 6.3 Kết quả Phase 0 (2026-11-28, VPS Tokyo)
-
-| Kiểm tra | Kết quả |
-|---|---|
-| Clock Binance | −3 ms |
-| USDT futures | 99,345 |
-| Leverage ENA | 2x |
-| Fee | maker 0,02% / taker 0,05% |
-| GTX tại ask | 10/10 `NEW`, `executedQty=0`, hủy sạch |
-| GTX crossing | reject `-5022`, không fill |
-| GTX fill test | 50 ENA, `maker=true`, fee 0,00100669 USDT (0,02%) |
-| Vị thế sau test | 0 |
-| Lệnh treo | 0 |
-
-**Gate 0: ĐẠT.** Không có entry taker; GTX hoạt động đúng post-only.
+### Kết quả Phase 0 (2026-11-28)
+- Clock −3 ms; USDT futures 99,345; leverage 2x (test).
+- 10/10 GTX NEW; crossing reject `-5022`; fill 50 ENA maker=true fee 0,00100669 USDT; đóng vị thế; 0 lệnh treo.
+- **Gate 0 đạt.**
 
 ---
 
-## 7. Phase 1 — Backtest đa coin
+## 7. Phase 0.5 — Perp maker markout tại z ≥ 3
 
-- Universe: 15–40 coin đạt lọc.
-- 30 ngày, nến 1m MEXC spot + Binance perp.
-- Tính basis, median, σ, z.
-- Vào khi z ≥ 3; perp GTX SELL tại ask; giả định khớp nếu high 1m kế tiếp ≥ ask (cận trên).
-- Spot taker mua tại ask + slippage 5 bp.
-- Exit khi z ≤ 0 hoặc max hold 10/60 phút.
-- Phí: perp maker 2 bp; spot taker 5 bp entry; spot taker 5 bp exit; perp exit maker 2 bp hoặc taker 5 bp fallback.
-- Funding thực tế.
-- Xuất:
-  - net theo coin và theo episode;
-  - net theo z 3–4 / ≥4;
-  - win rate, drawdown, fill rate;
-  - bao nhiêu coin dương.
+Đây là phép đo kiểm chứng luận điểm, rẻ hơn backtest.
 
-**Gate 1:** trung vị net > +2 bp/lệnh sau phí; ≥ 50% coin dương; CI cluster không cắt 0; drawdown < 5%. Nếu âm → dừng, không live.
+Tại mỗi lần z ≥ 3:
+- đặt GTX SELL tại ask, timeout 2s, requote tối đa N lần;
+- ghi `t_place`, `p_limit`, `t_fill`, `p_fill`, perp mid @10s/60s/5m/30m, basis;
+- tính:
+```
+perp_maker_markout(h) = (p_fill − perp_mid(h)) / p_fill × 10000
+toxicity = markout(filled) − markout(unfilled counterfactual)
+```
+- Đo **P(fill trong 2s / 1 phút / 3 phút)** và time-to-fill.
+
+**Gate 0.5:** markout@60s > 0; toxicity ≥ 0; P(fill 3 phút) đủ lớn. Nếu markout âm → đảo chân thất bại; dừng.
 
 ---
 
-## 8. Phase 2 — Micro live 3–5 coin
+## 8. Phase 1 — Backtest
+
+### 8.1 Phase 1a — Tick-level simulator (bắt buộc)
+- Nguồn: `data.binance.vision` aggTrades/bookTicker USDⓈ-M theo ngày.
+- Mô phỏng queue: cộng volume tại/qua giá, khớp khi vượt size đứng trước.
+- Xuất phân bố **time-to-fill** thay cho giả định high>=ask.
+- Không có bước này → Gate 1 là số của thế giới không tồn tại.
+
+### 8.2 Phase 1b — PnL backtest
+- 15–40 coin, 30 ngày.
+- Vào z≥3; perp GTX fill theo phân bố time-to-fill 1a; spot taker.
+- Exit z≤0 hoặc 10/60 phút.
+- Phí: perp maker 2 bp; spot taker 5 bp entry/exit; **spot spread 5–7 bp**; perp spread +1,7 bp; funding.
+- Xuất: net theo coin/episode, z bins, win rate, drawdown, % coin dương.
+
+**Gate 1:** trung vị net > +2 bp **ở 60 phút**; 10 phút > 0; ≥50% coin dương; CI cluster không cắt 0; DD <5%. Chỉ loại cấu hình sai, không chứng minh edge.
+
+---
+
+## 9. Phase 2 — Mechanics live (không phải PnL gate)
 
 Chỉ chạy nếu Gate 1 đạt.
 
-- Coin: ENA, HYPE, PUMP, ADA, SEI, ORDI — chọn 3–5 coin thanh khoản nhất, không chọn theo kết quả đẹp.
-- Size $5–10/cặp; tối đa 2 vị thế đồng thời.
-- Mục tiêu 20–30 cặp.
-- Quy trình mỗi cặp:
-  1. Chờ z ≥ 3.
-  2. Đặt perp GTX SELL tại ask.
-  3. Chờ 1–2s; không khớp → hủy, không hedge.
-  4. Khớp → audit maker/fee.
-  5. Mua spot taker ngay; ghi slippage.
-  6. Giữ đến z ≤ 0 hoặc max hold.
-  7. Exit perp GTX trước; fallback taker sau 3 lần.
-  8. Bán spot taker.
-  9. Ghi PnL cặp, phí, funding, leg status.
-
-**Gate 2:** 100% entry maker; GTX fill ≥ 20%; leg risk < 5%; slippage spot < 10 bp; net > +2 bp/lệnh sau phí; không lỗi vận hành.
+- 3–5 coin thanh khoản; size $5–10; tối đa 2 vị thế; cooldown 15–20 phút.
+- 20–30 cặp.
+- Quy trình: z≥3 → GTX SELL ask → chờ 1–2s → không khớp hủy → khớp audit maker → spot taker hedge → hold z≤0/max → exit GTX/fallback.
+- **Gate 2 (mechanics):** 100% entry maker; leg risk <5%; spot slippage <10 bp (hoặc cap); fee đúng; log đủ; không lỗi vận hành.
+- **Không dùng Gate 2 để kết luận PnL.** 30 cặp → CI ±4,5 bp; effective n 10–15 → ±6–8 bp.
 
 ---
 
-## 9. Phase 3 — Mở rộng (nếu Gate 2 đạt)
+## 10. Phase 3 — PnL gate
 
-- Thêm coin từ universe đã lọc.
-- Tăng size dần; vẫn tối đa 2–3 vị thế.
-- Theo dõi:
-  - net theo coin/giờ;
-  - cross-venue blowout;
-  - funding;
-  - drawdown stress.
-- Chỉ tăng size khi CI 95% vẫn dương.
+- Chỉ tăng size khi **n ≥ 150** và CI95 net không cắt 0.
+- n=150 → CI ±2,0 bp; n=270 → ±1,5 bp.
+- Theo dõi drawdown, basis stop, cross-venue blowout, funding.
+- Nếu net <0 sau 20 cặp: kill switch thảm hoạ, không phải tiêu chí đánh giá.
 
 ---
 
-## 10. Chỉ số web/log
+## 11. Chỉ số web/log
 
 - z, basis_entry, basis_exit
-- perp_order_status, perp_maker, perp_entry_fee
-- spot_hedge_price, spot_slippage_bp, spot_taker_fee
+- perp_order_status, perp_maker, perp_entry_fee, time_to_fill
+- spot_hedge_price, spot_slippage_bp, spot_taker_fee, is_partial
 - leg_status: hedged/naked/timeout
 - exit_perp_mode: maker/taker_fallback
 - pair_gross_bp, pair_net_bp, funding_paid, cumulative_net
@@ -229,43 +246,35 @@ Chỉ chạy nếu Gate 1 đạt.
 
 ---
 
-## 11. Tiêu chí dừng
+## 12. Tiêu chí dừng
 
-- Perp entry bị taker.
-- Phí perp entry > 0,02%.
-- Leg risk > 5%.
-- GTX fill < 10–20%.
-- Net < 0 sau 20 cặp.
-- Drawdown > 5% vốn test.
-- Basis không hội tụ ở z≥3.
+- Perp entry taker / fee >0,02%.
+- Leg risk >5%.
+- GTX fill <20% trong 3 phút (hoặc thấp hơn theo Phase 0.5).
+- Net <0 sau 20 cặp (kill switch).
+- DD >5% vốn test.
+- Basis không hội tụ; basis stop z≥6.
 - Lỗi vận hành nghiêm trọng.
-
----
-
-## 12. Chống overfit / multiple testing
-
-- Chốt universe/filter trước khi xem kết quả.
-- Backtest **tất cả** coin đạt filter, không chỉ coin đẹp.
-- Báo cáo trung vị theo coin và % coin dương.
-- Gom episode; cluster bootstrap.
-- Nếu chỉ 1–2 coin dương nhờ may mắn → không phải edge.
-- Walk-forward/out-of-sample nếu có thể.
 
 ---
 
 ## 13. Thứ tự thực hiện
 
-1. Phase 0 lock test.
-2. Phase 1 backtest đa coin (15–40 coin).
-3. Phase 2 micro live 3–5 coin, tối đa 2 vị thế.
-4. Phase 3 mở rộng nếu pass.
-5. GO/NO-GO.
+1. Phase -1: dislocation perp-led/spot-led.
+2. Phase 0: lock test + IOC check.
+3. Phase 0.5: perp maker markout tại z≥3.
+4. Phase 1a: tick-level fill simulator.
+5. Phase 1b: PnL backtest đa coin.
+6. Phase 2: mechanics live 20–30 cặp.
+7. Phase 3: PnL n≥150.
+8. GO/NO-GO.
 
 ---
 
 ## 14. Trạng thái hiện tại
 
-- Phase 0: **chưa hoàn tất** (Binance signed client đang dựng; chưa đặt lệnh perp).
+- Phase 0: **đạt** (lock test, 2026-11-28).
+- Phase -1: chưa chạy.
+- Phase 0.5: chưa chạy.
 - Phase 1/2/3: chưa chạy.
-- Chưa có vị thế perp; không có lệnh treo.
-- Kết quả trước đó: spot maker MEXC âm; basis z≥3 hội tụ mạnh; GTX hedge 36% upper bound, leg risk 64% ở random z.
+- Chưa có vị thế perp; không lệnh treo.
