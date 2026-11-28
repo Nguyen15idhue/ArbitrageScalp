@@ -236,6 +236,17 @@ go run ./cmd/fitparams -days 30 -out data/signal_params.json
 
 **Đo được sau khi sửa:** feed spot ~100 msg/s, perp ~300 msg/s; z cập nhật mỗi giây; không còn lỗi 403.
 
+**Ngưỡng stale khác nhau theo venue (2026-11-28):**
+
+| Venue | Kiểu feed | Ngưỡng vào lệnh | Lý do |
+|---|---|---:|---|
+| MEXC spot | push 100ms | 2.000 ms | im lặng > 2s là bất thường thật |
+| Binance perp | edge-triggered | 5.000 ms | chỉ gửi khi best bid/ask đổi; coin mỏng yên 2–4s là bình thường |
+
+Đo gap `bookTicker` perp 60s trên 10 coin: median 1–13 ms, p95 0,1–1,4 s, max 4,1 s (ORDI). Vì vậy ngưỡng 2s cho perp sinh **báo đỏ giả** (SEI/OP/ORDI stale 2,1–2,9 s trong lúc thị trường đứng yên).
+
+Chỉ ghi `last_error` khi stale vượt `--quiet-report-ms` (mặc định 10 s); dưới ngưỡng đó runner lặng lẽ bỏ qua, không làm đỏ dashboard.
+
 ---
 
 ## 8. Phase 1 — Backtest

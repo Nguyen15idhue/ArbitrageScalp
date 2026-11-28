@@ -30,6 +30,7 @@ const $=id=>document.getElementById(id);
 const fmt=(x,n=2)=>(x===null||x===undefined||isNaN(x))?'—':Number(x).toFixed(n);
 const ttf=ms=>ms?(ms/1000).toFixed(1)+'s':'—';
 const age=ms=>(ms===null||ms===undefined||ms<0)?'—':(ms<1000?ms+'ms':(ms/1000).toFixed(1)+'s');
+const mcell=(mid,a)=>(mid?fmt(mid,6):'—')+'<div class="d" style="font-size:10px">'+age(a)+'</div>';
 function card(k,v,cls){return '<div class="card"><div class="k">'+k+'</div><div class="v '+(cls||'')+'">'+v+'</div></div>'}
 async function tick(){try{
 const d=await(await fetch('/api/summary',{cache:'no-store'})).json();const o=d.overview,f=d.feed||{};
@@ -51,10 +52,10 @@ $('feed').innerHTML='<span class="pill '+((!bad1(sAge))?'ok':'bad')+'">MEXC spot
 $('syms').innerHTML=(d.symbols||[]).map(s=>{
  const zc=s.z>=3?'ok':(s.z>0?'w':'');
  const status=s.active?'<span class="b">ACTIVE</span>':(s.z>=3?'<span class="ok">ZONE</span>':'<span class="d">WAIT</span>');
- return '<tr><td>'+s.symbol+'</td><td class="'+zc+'">'+fmt(s.z)+'</td><td class="d">'+age(Date.now()-s.z_ms)+'</td><td>'+(s.spot_mid?fmt(s.spot_mid,6):'—')+'</td><td>'+(s.perp_mid?fmt(s.perp_mid,6):'—')+'</td><td>'+fmt(s.basis_bp)+'</td><td class="'+(s.disloc_bp>=0?'ok':'bad')+'">'+fmt(s.disloc_bp)+'</td><td>'+s.attempts+'</td><td>'+s.fills+'</td><td class="'+(s.markout10>=0?'ok':'bad')+'">'+fmt(s.markout10)+'</td><td class="'+(s.markout60>=0?'ok':'bad')+'">'+fmt(s.markout60)+'</td><td>'+ttf(s.ttf_ms)+'</td><td>'+status+'</td></tr>'
+ return '<tr><td>'+s.symbol+'</td><td class="'+zc+'">'+fmt(s.z)+'</td><td class="d">'+age(Date.now()-s.z_ms)+'</td><td>'+mcell(s.spot_mid,s.spot_age_ms)+'</td><td>'+mcell(s.perp_mid,s.perp_age_ms)+'</td><td>'+fmt(s.basis_bp)+'</td><td class="'+(s.disloc_bp>=0?'ok':'bad')+'">'+fmt(s.disloc_bp)+'</td><td>'+s.attempts+'</td><td>'+s.fills+'</td><td class="'+(s.markout10>=0?'ok':'bad')+'">'+fmt(s.markout10)+'</td><td class="'+(s.markout60>=0?'ok':'bad')+'">'+fmt(s.markout60)+'</td><td>'+ttf(s.ttf_ms)+'</td><td>'+status+'</td></tr>'
 }).join('')||'<tr><td colspan="13" class="d">—</td></tr>';
 $('fills').innerHTML=(d.fills||[]).map(f=>'<tr><td>'+new Date(f.time).toLocaleTimeString('vi-VN')+'</td><td>'+f.symbol+'</td><td>'+fmt(f.z)+'</td><td>'+fmt(f.disloc_bp)+'</td><td>'+f.p_fill+'</td><td>'+f.qty+'</td><td>'+ttf(f.ttf_ms)+'</td><td class="'+(f.markout10>=0?'ok':'bad')+'">'+fmt(f.markout10)+'</td><td class="'+(f.markout60>=0?'ok':'bad')+'">'+fmt(f.markout60)+'</td><td>'+f.fee+'</td><td>'+(f.maker?'✓':'✗')+'</td></tr>').join('')||'<tr><td colspan="11" class="d" style="text-align:center">chưa có fill</td></tr>';
-$('err').textContent=(d.symbols||[]).filter(s=>s.last_error).map(s=>s.symbol+': '+s.last_error).join(' | ');
+$('err').textContent=(d.symbols||[]).filter(s=>s.last_error).map(s=>{const m=String(s.last_error);return s.symbol+': '+(m.startsWith(s.symbol+': ')?m.slice(s.symbol.length+2):m)}).join(' | ');
 }catch(e){$('err').textContent='Lỗi dashboard: '+e}
 $('clock').textContent=new Date().toLocaleTimeString('vi-VN')}
 tick();setInterval(tick,2000);

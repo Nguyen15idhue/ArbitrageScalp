@@ -1,6 +1,7 @@
 package signal
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -34,7 +35,7 @@ func TestLiveZ(t *testing.T) {
 		perp:    live.Quote{Symbol: "X", Bid: dec("100.4"), Ask: dec("100.6"), RecvMS: 1000},
 		hasSpot: true, hasPerp: true,
 	}
-	m := NewLive(Params{Symbol: "X", Median: 0.002, Sigma: 0.001}, src, 2000)
+	m := NewLive(Params{Symbol: "X", Median: 0.002, Sigma: 0.001}, src, 2000, 5000)
 	z, s, p, err := m.Evaluate(1500)
 	if err != nil {
 		t.Fatalf("Evaluate lỗi: %v", err)
@@ -53,14 +54,45 @@ func TestLiveRejectsStale(t *testing.T) {
 		perp:    live.Quote{Bid: dec("100.4"), Ask: dec("100.6"), RecvMS: 1000},
 		hasSpot: true, hasPerp: true,
 	}
-	m := NewLive(Params{Symbol: "X", Median: 0, Sigma: 0.001}, src, 2000)
+	m := NewLive(Params{Symbol: "X", Median: 0, Sigma: 0.001}, src, 2000, 5000)
 	if _, _, _, err := m.Evaluate(4000); err == nil {
 		t.Fatal("quote cũ 3s phải bị loại")
 	}
 }
 
+// A thin perp book stops updating for a few seconds without anything being
+// wrong; that must not be treated like a dead spot feed.
+func TestLiveQuietPerpAllowed(t *testing.T) {
+	src := fakeSource{
+		spot:    live.Quote{Bid: dec("99.9"), Ask: dec("100.1"), RecvMS: 2000},
+		perp:    live.Quote{Bid: dec("100.4"), Ask: dec("100.6"), RecvMS: 1000},
+		hasSpot: true, hasPerp: true,
+	}
+	m := NewLive(Params{Symbol: "X", Median: 0.002, Sigma: 0.001}, src, 2000, 5000)
+	if _, _, _, err := m.Evaluate(3500); err != nil {
+		t.Fatalf("perp yên 2,5s vẫn phải dùng được: %v", err)
+	}
+}
+
+func TestLiveStaleErrorCarriesAge(t *testing.T) {
+	src := fakeSource{
+		spot:    live.Quote{Bid: dec("99.9"), Ask: dec("100.1"), RecvMS: 5000},
+		perp:    live.Quote{Bid: dec("100.4"), Ask: dec("100.6"), RecvMS: 1000},
+		hasSpot: true, hasPerp: true,
+	}
+	m := NewLive(Params{Symbol: "X", Median: 0, Sigma: 0.001}, src, 2000, 5000)
+	_, _, _, err := m.Evaluate(6100)
+	var stale *StaleError
+	if !errors.As(err, &stale) {
+		t.Fatalf("muốn *StaleError, được %T: %v", err, err)
+	}
+	if stale.Venue != "perp" || stale.AgeMS != 5100 {
+		t.Fatalf("sai nội dung: venue=%s age=%d", stale.Venue, stale.AgeMS)
+	}
+}
+
 func TestLiveRejectsMissingFeed(t *testing.T) {
-	m := NewLive(Params{Symbol: "X", Median: 0, Sigma: 0.001}, fakeSource{}, 2000)
+	m := NewLive(Params{Symbol: "X", Median: 0, Sigma: 0.001}, fakeSource{}, 2000, 5000)
 	if _, _, _, err := m.Evaluate(1000); err == nil {
 		t.Fatal("thiếu quote phải trả lỗi")
 	}
@@ -72,7 +104,7 @@ func TestLiveZeroSigma(t *testing.T) {
 		perp:    live.Quote{Bid: dec("100.4"), Ask: dec("100.6"), RecvMS: 1000},
 		hasSpot: true, hasPerp: true,
 	}
-	m := NewLive(Params{Symbol: "X", Median: 0, Sigma: 0}, src, 5000)
+	m := NewLive(Params{Symbol: "X", Median: 0, Sigma: 0}, src, 2000, 5000)
 	if _, _, _, err := m.Evaluate(1000); err == nil {
 		t.Fatal("sigma 0 phải trả lỗi")
 	}

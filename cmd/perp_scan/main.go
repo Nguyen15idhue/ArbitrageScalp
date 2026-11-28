@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -28,6 +29,8 @@ type symStat struct {
 	ZMS        int64   `json:"z_ms"`
 	SpotMid    float64 `json:"spot_mid"`
 	PerpMid    float64 `json:"perp_mid"`
+	SpotAgeMS  int64   `json:"spot_age_ms"`
+	PerpAgeMS  int64   `json:"perp_age_ms"`
 	BasisBP    float64 `json:"basis_bp"`
 	DislocBP   float64 `json:"disloc_bp"`
 	Attempts   int     `json:"attempts"`
@@ -79,6 +82,7 @@ func (s *stats) quote(sym string, z float64, spot, perp live.Quote, median float
 		v.PerpMid, _ = perp.Mid().Float64()
 		v.BasisBP = basisBP(spot, perp)
 		v.DislocBP = v.BasisBP - median*10000
+		v.LastError = ""
 	}
 	s.mu.Unlock()
 }
@@ -128,9 +132,20 @@ func (s *stats) snapshot() map[string]any {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	syms := make([]symStat, 0, len(s.syms))
+	nowMS := time.Now().UnixMilli()
 	var attempts, fills, active, zge int
 	var sum10, sum60 float64
 	for _, v := range s.syms {
+		if q, ok := s.hub.Spot(v.Symbol); ok {
+			v.SpotAgeMS = q.AgeMS(nowMS)
+		} else {
+			v.SpotAgeMS = -1
+		}
+		if q, ok := s.hub.Perp(v.Symbol); ok {
+			v.PerpAgeMS = q.AgeMS(nowMS)
+		} else {
+			v.PerpAgeMS = -1
+		}
 		syms = append(syms, *v)
 		attempts += v.Attempts
 		fills += v.Fills
@@ -181,7 +196,9 @@ func main() {
 	listen := flag.String("listen", ":8080", "web duy nhất")
 	maxActive := flag.Int("max-active", 3, "số vị thế đồng thời tối đa")
 	paramsPath := flag.String("params", "data/signal_params.json", "file median/sigma (sinh bởi cmd/fitparams)")
-	maxZAge := flag.Int64("max-quote-age-ms", 2000, "tuổi tối đa của quote WS trước khi bỏ qua")
+	maxSpotAge := flag.Int64("max-spot-age-ms", 2000, "tuổi tối đa của quote spot MEXC trước khi bỏ qua")
+	maxPerpAge := flag.Int64("max-perp-age-ms", 5000, "tuổi tối đa của quote perp Binance trước khi bỏ qua")
+	quietMS := flag.Int64("quiet-report-ms", 10000, "chỉ báo lỗi stale khi vượt ngưỡng này (im lặng với coin yên ắng)")
 	flag.Parse()
 
 	var symbols []string
@@ -264,7 +281,7 @@ func main() {
 			st.error(sym, "không có params")
 			continue
 		}
-		go worker(ctx, btc, run, st, sem, info[sym], signal.NewLive(p, hub, *maxZAge), sym, sz, *perSym, cfg.KillFile)
+		go worker(ctx, btc, run, st, sem, info[sym], signal.NewLive(p, hub, *maxSpotAge, *maxPerpAge), sym, sz, *perSym, cfg.KillFile, *quietMS)
 	}
 	<-ctx.Done()
 	fmt.Println("Kết thúc.")
@@ -323,7 +340,7 @@ func waitFeed(ctx context.Context, symbols []string, hub *live.Hub, timeout time
 }
 
 func worker(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st *stats, sem chan struct{},
-	si *binance.SymbolInfo, sig *signal.Live, sym string, size decimal.Decimal, maxFills int, killFile string) {
+	si *binance.SymbolInfo, sig *signal.Live, sym string, size decimal.Decimal, maxFills int, killFile string, quietMS int64) {
 
 	if si == nil {
 		st.error(sym, "không có exchangeInfo")
@@ -356,6 +373,13 @@ func worker(ctx context.Context, btc *binance.TradeClient, run *journal.Run, st 
 		now := time.Now()
 		z, spot, perp, err := sig.Evaluate(now.UnixMilli())
 		if err != nil {
+			// A thin perp book can legitimately go quiet for a few seconds; that
+			// is not an error worth showing. Only a long silence is.
+			var stale *signal.StaleError
+			if errors.As(err, &stale) && stale.AgeMS < quietMS {
+				sleep(ctx, time.Second)
+				continue
+			}
 			st.error(sym, err.Error())
 			sleep(ctx, time.Second)
 			continue
