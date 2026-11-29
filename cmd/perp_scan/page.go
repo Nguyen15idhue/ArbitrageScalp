@@ -152,7 +152,7 @@ async function tick(){
    card('Active',o.active+'/'+g.max_active,o.active>0?'w':''),
    card('Net TB',fmt(o.avg_net_bp)+' bp',o.avg_net_bp>=0?'ok':'bad'),
    card('Spot maker',fmt(w.spot_maker_share,0)+'%',w.spot_maker_share>=60?'ok':'w'),
-   card('Taker leg',fmt(w.taker_leg_share,0)+'%',w.taker_leg_share<=25?'ok':'bad'),
+   card('Taker/ch?n',fmt(w.taker_leg_share,2),w.taker_leg_share<=1.2?'ok':'bad'),
    card('Leg gap',fmt(w.leg_gap_ms,0)+' ms',w.leg_gap_ms<=500?'ok':'w')
   ].join('');
   const a=d.alert||{};

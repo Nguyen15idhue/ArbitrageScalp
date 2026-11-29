@@ -210,6 +210,8 @@ type gateCfg struct {
 	// trade profitable instead of just fast.
 	MinNetTaker   float64
 	MinNetDefault float64
+	// MaxExitSlipBP stops the pair from leaving while the spot book is thin.
+	MaxExitSlipBP float64
 }
 
 // symState guards one coin's dashboard fields. The worker that owns the coin is
@@ -687,8 +689,9 @@ func main() {
 	requoteWait := flag.Duration("requote-wait", 3*time.Second, "giữ maker sau re-quote trước khi taker")
 	legTimeout := flag.Duration("leg-timeout", 8*time.Second, "trần tuyệt đối cho một chân")
 	evalMS := flag.Int("eval-interval-ms", 50, "khoảng cách tối thiểu giữa 2 lần đánh giá mỗi coin (ms)")
-	minNetTaker := flag.Float64("min-net-taker", 12, "net tối thiểu (bp) để vào bằng taker 2 chân")
+	minNetTaker := flag.Float64("min-net-taker", 25, "net tối thiểu (bp) để vào bằng taker 2 chân")
 	minNetDefault := flag.Float64("min-net-default", 8, "net tối thiểu (bp) cho chế độ mặc định perp-maker/spot-taker")
+	maxExitSlip := flag.Float64("max-exit-slip-bp", 15, "trượt tối đa (bp) khi thoát spot; sổ mỏng hơn thì chờ")
 	flag.Parse()
 
 	cfg, err := config.Load(".env")
@@ -813,6 +816,7 @@ func main() {
 		EvalIntervalMS:    *evalMS,
 		MinNetTaker:       *minNetTaker,
 		MinNetDefault:     *minNetDefault,
+		MaxExitSlipBP:     *maxExitSlip,
 	}
 	st := newStats(symbols, hub, gate)
 	st.runID = run.ID

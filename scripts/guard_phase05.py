@@ -78,6 +78,8 @@ FEED_DEAD_MS = 60_000
 FEED_RESTART_LIMIT = 3
 FILL_MARKOUT_LIMIT = -10.0
 FILL_MARKOUT_MIN_N = 10
+NET_STOP_BP = -20.0
+NET_STOP_MIN_N = 10
 NET_STOP_BP = -25.0
 HEDGE_FAIL_LIMIT = 3
 PARAMS_WARN_DAYS = 7
@@ -303,11 +305,11 @@ def restart() -> None:
            "--max-active", MAX_ACTIVE, "--cooldown", COOLDOWN,
            "--max-spot-spread-bp", "40", "--max-perp-spread-bp", "15",
            "--min-disloc-to-spread", "1.0", "--min-trades-per-min", "60",
-           "--min-net-taker", "25", "--min-net-default", "8",
+           "--min-net-taker", "25", "--min-net-default", "8", "--max-exit-slip-bp", "15",
            "--min-top-mult", "1.5", "--max-entry-slip-bp", "5",
            "--entry-wait", "5s", "--requote-wait", "3s", "--leg-timeout", "8s",
            "--eval-interval-ms", "200",
-           "--target-bp", "18", "--stop-bp", "15", "--stop-sigma", "1.2", "--max-hold", "30m",
+           "--target-bp", "18", "--stop-bp", "15", "--stop-sigma", "1.2", "--max-hold", "4h",
            "--hedge", "--min-residual-bp", "10", "--target-net-bp", "25",
            "--basis-stop-bp", "15", "--spot-exit-wait", "30s",
            "--max-zone-minutes", "90",
@@ -483,7 +485,7 @@ def main() -> None:
 
         wf = ov.get("waterfall") or {}
         if int(wf.get("n") or 0) >= MIN_PAIRS_FOR_SHARE:
-            if float(wf.get("taker_leg_share") or 0) > TAKER_LEG_LIMIT:
+            if float(wf.get("taker_leg_share") or 0) > 1.5:
                 alert_write("halt",
                             f"taker leg {wf.get('taker_leg_share'):.0f}% > {TAKER_LEG_LIMIT:.0f}% "
                             f"tren {wf.get('n')} cap - dung vao lenh moi", halt=True)
@@ -507,11 +509,12 @@ def main() -> None:
             else:
                 spot_orphan_hits = 0
 
-        if len(fill_rows) >= FILL_MARKOUT_MIN_N:
-            mo60 = sum(float(x.get("markout60", 0)) for x in fill_rows) / len(fill_rows)
-            if mo60 < FILL_MARKOUT_LIMIT:
+        if len(fill_rows) >= NET_STOP_MIN_N:
+            recent = fill_rows[-20:]
+            avg_net = sum(float(x.get("net_bp", 0)) for x in recent) / len(recent)
+            if avg_net < NET_STOP_BP:
                 alert_write("halt",
-                            f"markout60 trung binh {mo60:.1f}bp < {FILL_MARKOUT_LIMIT} - "
+                            f"net trung binh {avg_net:.1f}bp < {NET_STOP_BP} tren {len(recent)} cap - "
                             f"dung vao lenh moi", halt=True)
 
         s, orders = binance("GET", "/fapi/v1/openOrders", signed=True)

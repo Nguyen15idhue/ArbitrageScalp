@@ -577,7 +577,7 @@ func (s *Store) Waterfall(n int) (Waterfall, error) {
 		       COALESCE(AVG(net_bp),0),
 		       COALESCE(SUM(CAST(net_usdt AS REAL)),0),
 		       COALESCE(AVG(spot_entry_maker),1)*100,
-		       COALESCE(AVG(taker_legs),0)*50,
+		       COALESCE(AVG(taker_legs),0),
 		       COALESCE(AVG(leg_gap_ms),0)
 		FROM (SELECT * FROM positions WHERE status='closed' AND hedged=1
 		      ORDER BY t_close_ms DESC LIMIT ?)`, n)

@@ -845,10 +845,11 @@ func enterTakerPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clie
 		st.skip(sym, "MEXC REST đang lỗi")
 		return nil, false
 	}
-	// A taker order walks the book, so demand real depth at the touch.
-	need := g.Size.Mul(decimal.NewFromInt(3)).InexactFloat64()
+	// Dual taker pays two spreads and needs real depth: SIREN went in on a
+	// shallow top and exited 1 % below mid.
+	need := g.Size.Mul(decimal.NewFromInt(10)).InexactFloat64()
 	if topUSDT(spot) < need || topUSDT(perp) < need {
-		st.skip(sym, "sổ mỏng cho taker (cần top ≥ 3× size)")
+		st.skip(sym, "sổ mỏng cho taker 2 chân (cần top ≥ 10× size)")
 		return nil, false
 	}
 	if g.MaxEntrySlipBP > 0 {
@@ -989,8 +990,11 @@ func enterPerpMakerSpotTaker(ctx context.Context, btc *binance.TradeClient, mc *
 			st.skip(sym, fmt.Sprintf("depth slip %.1fbp > %.0f", bp, g.MaxEntrySlipBP))
 			return nil, false
 		}
-		// Round trip: spot crossed twice (in and out) plus the real taker fee.
-		round := 2*bp + 2*spotTakerBP(sm) + 2*perp.SpreadBP() + 15
+		// Round trip in both directions: cross the spot book on the way in and
+		// again on the way out, pay the real taker fee, give up the residual we
+		// always leave, and require a 30 % margin.
+		fees := spotTakerBP(sm) + 2*perpMakerFee
+		round := (bp + bp + fees + exitResidualBP + slipBufferBP) * 1.3
 		if disloc < round {
 			st.skip(sym, fmt.Sprintf("chi phí vòng %.0fbp > disloc %.0fbp", round, disloc))
 			return nil, false
@@ -1381,6 +1385,8 @@ func runHedgedPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 	// to answer whether exiting early leaves money on the table.
 	mfe, mae := 0.0, 0.0
 	var tMFE, tMAE int64
+	var lastBookCheckMS int64
+	thinWarned := false
 	reason := "timeout"
 	var mid10, mid60 decimal.Decimal
 	var basisExit float64
@@ -1421,16 +1427,34 @@ func runHedgedPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 		if -netNow > mae {
 			mae, tMAE = -netNow, now
 		}
-		if nowDisloc <= g.MinResidualBP {
-			reason = "converged"
-			break
+		want := ""
+		switch {
+		case nowDisloc <= g.MinResidualBP:
+			want = "converged"
+		case gross-fees >= g.TargetNetBP:
+			want = "profit_target"
+		case nowDisloc >= d0+g.BasisStopBP:
+			want = "basis_stop"
 		}
-		if gross-fees >= g.TargetNetBP {
-			reason = "profit_target"
-			break
-		}
-		if nowDisloc >= d0+g.BasisStopBP {
-			reason = "basis_stop"
+		if want != "" {
+			// Do not leave the pair into a thin spot book: crossing it can cost
+			// more than the whole edge (SIREN sold 102 bp below mid). We are
+			// hedged, so waiting is cheap; max-hold still forces the exit.
+			limit := g.MaxExitSlipBP
+			if want == "basis_stop" {
+				limit *= 2
+			}
+			if limit > 0 && now-lastBookCheckMS >= 5000 {
+				lastBookCheckMS = now
+				if slip, e := spotSlipBP(ctx, mc, sym, notional.InexactFloat64(), 20); e == nil && slip > limit {
+					if !thinWarned {
+						st.error(sym, fmt.Sprintf("sổ spot mỏng (%.0fbp) — giữ lệnh, chờ thoát", slip))
+						thinWarned = true
+					}
+					break
+				}
+			}
+			reason = want
 			break
 		}
 	}
