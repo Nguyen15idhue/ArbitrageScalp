@@ -20,6 +20,10 @@ import (
 type spotMeta struct {
 	lot  decimal.Decimal
 	minQ decimal.Decimal
+	// Per-symbol commissions in bp: MEXC charges 0 maker and 5 or 8 bp taker
+	// depending on the symbol. A flat 5 understated half the universe.
+	makerBP float64
+	takerBP float64
 }
 
 // loadSpotMetas reads the MEXC filters for every symbol in one request.
@@ -36,7 +40,10 @@ func loadSpotMetas(ctx context.Context, mc *mexc.Client) (map[string]spotMeta, e
 		if d, e := decimal.NewFromString(s.BaseSizePrecision); e == nil && d.IsPositive() {
 			lot = d
 		}
-		out[s.Symbol] = spotMeta{lot: lot, minQ: lot}
+		mk, _ := decimal.NewFromString(s.MakerCommission)
+		tk, _ := decimal.NewFromString(s.TakerCommission)
+		out[s.Symbol] = spotMeta{lot: lot, minQ: lot,
+			makerBP: mk.InexactFloat64() * 10000, takerBP: tk.InexactFloat64() * 10000}
 	}
 	return out, nil
 }
@@ -45,10 +52,10 @@ func loadSpotMetas(ctx context.Context, mc *mexc.Client) (map[string]spotMeta, e
 type execMode int
 
 const (
-	// modeMakerBoth places both legs post-only (cheapest, slowest fill).
-	modeMakerBoth execMode = 1
-	// modeTakerBoth takes both legs immediately: the only way to catch a
-	// dislocation that lasts a second or two.
+	// modeMakerPerpTaker is the default: perp post-only, spot taken the moment
+	// the perp fills. Only one leg must fill, and the hedge has no time gap.
+	modeMakerPerpTaker execMode = 2
+	// modeTakerBoth takes both legs at once; reserved for rare, large edges.
 	modeTakerBoth execMode = 3
 )
 
@@ -56,7 +63,7 @@ func (m execMode) String() string {
 	if m == modeTakerBoth {
 		return "taker-both"
 	}
-	return "maker-both"
+	return "perp-maker-spot-taker"
 }
 
 // Fee per leg in bp (measured: MEXC maker 0, MEXC taker 5, Binance maker 2,
@@ -78,27 +85,35 @@ const (
 //
 // Entry fees depend on the mode; the exit is always maker (perp GTX + spot
 // LIMIT_MAKER), which is why exitFees is the same for both modes.
-func netEstimate(mode execMode, dislocBP, spotSpreadBP, perpSpreadBP float64) float64 {
-	entryFees := perpMakerFee + spotMakerFee
-	spreadCost := 0.0
-	switch mode {
-	case modeTakerBoth:
-		entryFees = perpTakerFee + spotTakerFee
+func netEstimate(mode execMode, dislocBP, spotSpreadBP, perpSpreadBP, spotTakerBP float64) float64 {
+	entryFees := perpMakerFee + spotTakerBP
+	spreadCost := spotSpreadBP / 2
+	if mode == modeTakerBoth {
+		entryFees = perpTakerFee + spotTakerBP
 		spreadCost = (spotSpreadBP + perpSpreadBP) / 2
 	}
-	exitFees := perpMakerFee + spotMakerFee
-	return dislocBP - exitResidualBP - entryFees - exitFees - spreadCost - slipBufferBP
+	// Exit is always perp maker + spot maker.
+	return dislocBP - exitResidualBP - entryFees - perpMakerFee - spreadCost - slipBufferBP
 }
 
 // pickMode chooses the cheapest mode whose expected net clears its own floor.
 // Taker is checked first because it is the only one that catches a spike, but it
 // is only allowed when the edge survives the spread it has to cross.
-func pickMode(g gateCfg, dislocBP, spotSpreadBP, perpSpreadBP float64) (execMode, float64, bool) {
-	if v := netEstimate(modeTakerBoth, dislocBP, spotSpreadBP, perpSpreadBP); v >= g.MinNetTaker {
+// spotTakerBP returns the venue taker fee in bp, defaulting to 5 when unknown.
+func spotTakerBP(sm spotMeta) float64 {
+	if sm.takerBP > 0 {
+		return sm.takerBP
+	}
+	return spotTakerFee
+}
+
+func pickMode(g gateCfg, dislocBP, spotSpreadBP, perpSpreadBP, spotTakerBP float64) (execMode, float64, bool) {
+	// Dual taker pays two spreads and two taker fees: only for rare, large edges.
+	if v := netEstimate(modeTakerBoth, dislocBP, spotSpreadBP, perpSpreadBP, spotTakerBP); v >= g.MinNetTaker {
 		return modeTakerBoth, v, true
 	}
-	if v := netEstimate(modeMakerBoth, dislocBP, spotSpreadBP, perpSpreadBP); v >= g.MinNetMaker {
-		return modeMakerBoth, v, true
+	if v := netEstimate(modeMakerPerpTaker, dislocBP, spotSpreadBP, perpSpreadBP, spotTakerBP); v >= g.MinNetDefault {
+		return modeMakerPerpTaker, v, true
 	}
 	return 0, 0, false
 }
@@ -188,10 +203,25 @@ func sellSpotExit(ctx context.Context, mc *mexc.Client, sym string, qty, lot, as
 	if price.IsZero() {
 		price = mid
 	}
-	o, lerr := mc.PlaceOrder(ctx, mexc.OrderRequest{
-		Symbol: sym, Side: "SELL", Type: "LIMIT_MAKER", Quantity: remaining.String(),
-		Price: format(price, 8), NewClientOrderID: fmt.Sprintf("sx-%s-%d", sym, time.Now().UnixMilli()),
-	})
+	placeMakerSell := func(px decimal.Decimal, tag string) (*mexc.Order, error) {
+		return mc.PlaceOrder(ctx, mexc.OrderRequest{
+			Symbol: sym, Side: "SELL", Type: "LIMIT_MAKER", Quantity: remaining.String(),
+			Price: px.String(), NewClientOrderID: fmt.Sprintf("sx-%s-%d-%s", sym, time.Now().UnixMilli(), tag),
+		})
+	}
+	o, lerr := placeMakerSell(price, "a")
+	if lerr != nil {
+		// A rejected post-only sell used to fall straight through to a market
+		// sell without a word (AKE paid 36 bp of slippage that way). Retry one
+		// tick above the ask, which is always post-only, and keep the reason.
+		retryPx := price.Add(quoteTick(price))
+		o2, lerr2 := placeMakerSell(retryPx, "b")
+		if lerr2 == nil {
+			o, lerr, price = o2, nil, retryPx
+		} else {
+			fmt.Printf("%s sellSpotExit: maker tu choi (%v), retry (%v) -> market\n", sym, lerr, lerr2)
+		}
+	}
 	if lerr == nil {
 		orderIDs = append(orderIDs, o.OrderID)
 		filled = o.Executed()
@@ -454,13 +484,25 @@ func decideFallback(perpFilled, spotFilled, stillGood bool) fallbackAction {
 // position, but it also must not turn every attempt into a taker. The order is
 // maker 5s -> maker re-quote 3s -> at most one taker leg, and only while the
 // dislocation is still above the gate.
+// enterPair picks the execution mode. Dual maker is retired: it needed both
+// legs to fill, which almost never happened, and the waiting time cost more in
+// slippage than the maker rebate saved.
 func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, st *stats,
 	si *binance.SymbolInfo, sm spotMeta, sig *signal.Live, sym string, g gateCfg,
 	mode execMode, step, tick, minNotional decimal.Decimal, z, disloc float64) (*pairEntry, bool) {
 
-	if mode == modeTakerBoth {
+	switch mode {
+	case modeTakerBoth:
 		return enterTakerPair(ctx, btc, mc, st, si, sm, sig, sym, g, step, minNotional, z, disloc)
+	default:
+		return enterPerpMakerSpotTaker(ctx, btc, mc, st, si, sm, sig, sym, g, step, tick, minNotional, z, disloc)
 	}
+}
+
+// enterDualMaker is the retired two-sided maker path, kept only as a reference.
+func enterDualMaker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, st *stats,
+	si *binance.SymbolInfo, sm spotMeta, sig *signal.Live, sym string, g gateCfg,
+	mode execMode, step, tick, minNotional decimal.Decimal, z, disloc float64) (*pairEntry, bool) {
 
 	snapMS := time.Now().UnixMilli()
 	spot, perp, err := sig.Snapshot(snapMS)
@@ -890,6 +932,160 @@ func enterTakerPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clie
 		ent.spotSlipBP = spx.Sub(spot.Mid()).Div(spot.Mid()).Mul(decimal.NewFromInt(10000)).InexactFloat64()
 	}
 	st.activeOn(sym, pf, snapMS, disloc, o.OrderID)
+	entered = true
+	return ent, true
+}
+
+// enterPerpMakerSpotTaker is the default entry: sell perp post-only, and the
+// moment it fills buy the spot hedge at market. Only one leg has to fill, and
+// the hedge happens in the same second, so the spot price has no time to run.
+func enterPerpMakerSpotTaker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, st *stats,
+	si *binance.SymbolInfo, sm spotMeta, sig *signal.Live, sym string, g gateCfg,
+	step, tick, minNotional decimal.Decimal, z, disloc float64) (*pairEntry, bool) {
+
+	snapMS := time.Now().UnixMilli()
+	spot, perp, err := sig.Snapshot(snapMS)
+	if err != nil {
+		st.error(sym, err.Error())
+		return nil, false
+	}
+	if !st.mexcOK() {
+		st.skip(sym, "MEXC REST đang lỗi")
+		return nil, false
+	}
+	// The spot leg will cross the book, so it needs real depth at the touch.
+	need := g.Size.Mul(decimal.NewFromInt(3)).InexactFloat64()
+	if topUSDT(spot) < need {
+		st.skip(sym, "sổ spot mỏng cho taker (cần top ≥ 3× size)")
+		return nil, false
+	}
+	if g.MinTopMult > 0 && topUSDT(perp) < g.Size.Mul(decimal.NewFromFloat(g.MinTopMult)).InexactFloat64() {
+		st.skip(sym, "sổ perp mỏng")
+		return nil, false
+	}
+	if g.MaxEntrySlipBP > 0 {
+		bp, derr := spotSlipBP(ctx, mc, sym, g.Size.InexactFloat64(), 20)
+		if derr != nil {
+			st.skip(sym, "depth loi: "+derr.Error())
+			return nil, false
+		}
+		if bp > g.MaxEntrySlipBP {
+			st.skip(sym, fmt.Sprintf("depth slip %.1fbp > %.0f", bp, g.MaxEntrySlipBP))
+			return nil, false
+		}
+		// Round trip: spot crossed twice (in and out) plus the real taker fee.
+		round := 2*bp + 2*spotTakerBP(sm) + 2*perp.SpreadBP() + 15
+		if disloc < round {
+			st.skip(sym, fmt.Sprintf("chi phí vòng %.0fbp > disloc %.0fbp", round, disloc))
+			return nil, false
+		}
+	}
+
+	perpTouch := floorToTick(perp.Ask, tick)
+	perpPx := insideTick(perpTouch, tick, perp.Bid, false)
+	if perpPx.IsZero() {
+		return nil, false
+	}
+	perpQty, spotQty, okQty := pairQty(g.Size, perpPx, step, sm.lot, minNotional)
+	if !okQty {
+		return nil, false
+	}
+
+	st.attempt(sym)
+	ent := &pairEntry{perpPx: perpPx, spotPx: spot.Bid,
+		basisEntry: signal.BasisBP(spot, perp), mode: modeMakerPerpTaker.String()}
+	att := func(result, reason string, orderID int64) store.Attempt {
+		return store.Attempt{
+			RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z, DislocBP: disloc,
+			Result: result, Reason: reason, OrderID: orderID, Mode: ent.mode,
+			PxTouch: perpTouch.String(), PxUsed: perpPx.String(),
+			SpotTouch: spot.Bid.String(), SpotUsed: spot.Ask.String(),
+		}
+	}
+
+	place := func(px decimal.Decimal) (*binance.TradeOrder, error) {
+		return btc.PlaceOrder(ctx, binance.OrderRequest{
+			Symbol: sym, Side: "SELL", Type: "LIMIT", TimeInForce: "GTX",
+			Quantity: format(perpQty, si.QuantityPrecision), Price: format(px, priceDec(si)),
+			NewClientOrderID: fmt.Sprintf("pm-%s-%d", sym, time.Now().UnixMilli()),
+		})
+	}
+	o, perr := place(perpPx)
+	if perr != nil && !perpPx.Equal(perpTouch) {
+		perpPx = perpTouch
+		o, perr = place(perpPx)
+	}
+	if perr != nil {
+		st.logAttempt(att("reject", "perp maker: "+perr.Error(), 0))
+		return nil, false
+	}
+	ent.perpID = o.OrderID
+	ent.tPlaceMS = time.Now().UnixMilli()
+	ent.latencyMS = ent.tPlaceMS - perp.RecvMS
+	st.activeOn(sym, perpPx, ent.tPlaceMS, disloc, o.OrderID)
+	entered := false
+	defer func() {
+		if !entered {
+			st.activeOff(sym)
+		}
+	}()
+
+	fill := waitFill(ctx, btc, sym, o.OrderID, g.EntryWait)
+	if fill == nil || !fill.Executed().IsPositive() {
+		if co, cerr := btc.CancelOrder(ctx, sym, o.OrderID); cerr == nil && co != nil && co.Executed().IsPositive() {
+			fill = co
+		} else {
+			st.logAttempt(att("miss", fmt.Sprintf("perp không khớp trong %s", g.EntryWait), o.OrderID))
+			return nil, false
+		}
+	}
+	tFill := time.Now().UnixMilli()
+	pf, _ := decimal.NewFromString(fill.AvgPrice)
+	if pf.IsZero() {
+		pf = perpPx
+	}
+	perpFill := fill.Executed()
+	notional := pf.Mul(perpFill)
+	maker, fee := settleFees(ctx, btc, sym, o.OrderID, perpMakerFee, notional)
+	if !maker {
+		_, _ = closeMarket(ctx, btc, sym, perpFill, si.QuantityPrecision)
+		st.error(sym, "ENTRY TAKER — dừng coin này")
+		st.logAttempt(att("reject", "perp vào bằng taker", o.OrderID))
+		return nil, false
+	}
+
+	// Hedge now, at market: every second of delay was measured as tens of bp.
+	sf, spx, sfee, sid, herr := buySpot(ctx, mc, sym, spotQty, sm.lot, spot.Mid())
+	if herr != nil || sf.IsZero() {
+		co, cerr := closeMarket(ctx, btc, sym, perpFill, si.QuantityPrecision)
+		cpx, cfee := orderFill(co, cerr, perp.Bid, perpFill)
+		ff := decimal.Zero
+		if sid != "" {
+			ff, _ = settleSpotOrder(ctx, mc, sym, sid, time.Second)
+		}
+		if ff.IsPositive() {
+			_, _, _ = unwindSpot(ctx, mc, st, sym, ff, spot.Bid)
+		}
+		st.recordAborted(sym, z, disloc, "perp", perpFill, pf, cpx, fee, cfee, "hedge_fail", o.OrderID)
+		st.hedgeFail()
+		st.error(sym, "hedge fail: "+errText(herr))
+		st.logAttempt(att("reject", "hedge fail: spot market "+errText(herr), o.OrderID))
+		return nil, false
+	}
+
+	ent.perpQty, ent.perpPx = perpFill, pf
+	ent.spotQty, ent.spotPx = sf, spx
+	ent.perpFee, ent.perpMaker = fee, maker
+	ent.spotFee = sfee
+	if sid != "" {
+		ent.spotIDs = append(ent.spotIDs, sid)
+	}
+	ent.tPerpFill, ent.tSpotFill = tFill, time.Now().UnixMilli()
+	ent.gapMS = ent.tSpotFill - tFill
+	ent.takerLegs = 1
+	if !spot.Mid().IsZero() && !spx.IsZero() {
+		ent.spotSlipBP = spx.Sub(spot.Mid()).Div(spot.Mid()).Mul(decimal.NewFromInt(10000)).InexactFloat64()
+	}
 	entered = true
 	return ent, true
 }
@@ -1334,7 +1530,7 @@ func runHedgedPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 		TReqMS: tClose, TFillMS: time.Now().UnixMilli(),
 		PFill: spotExitPx.String(), Qty: soldQty.String(),
 		Notional: spotExitPx.Mul(soldQty).String(), FeeUSDT: spotFeeExit.String(),
-		SlipBP: spotSlipExit, Maker: true})
+		SlipBP: spotSlipExit, Maker: !spotFeeExit.IsPositive()})
 
 	rec := journal.ProbeRecord{
 		ProbeID: probeID, Coin: sym, Venue: "Binance+MEXC", Side: "SELL",

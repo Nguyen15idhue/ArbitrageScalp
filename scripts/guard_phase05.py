@@ -69,7 +69,7 @@ MINUTES = "480"
 TAKER_LEG_LIMIT = 50.0
 SPOT_MAKER_MIN = 30.0
 MIN_PAIRS_FOR_SHARE = 20
-FEE_LIMIT_BP = 16.0
+FEE_LIMIT_BP = 26.0
 SPOT_ORPHAN_USD = 2.0
 
 ACTIVE_LIMIT_S = 180
@@ -303,7 +303,7 @@ def restart() -> None:
            "--max-active", MAX_ACTIVE, "--cooldown", COOLDOWN,
            "--max-spot-spread-bp", "40", "--max-perp-spread-bp", "15",
            "--min-disloc-to-spread", "1.0", "--min-trades-per-min", "60",
-           "--min-net-taker", "12", "--min-net-maker", "5",
+           "--min-net-taker", "25", "--min-net-default", "8",
            "--min-top-mult", "1.5", "--max-entry-slip-bp", "5",
            "--entry-wait", "5s", "--requote-wait", "3s", "--leg-timeout", "8s",
            "--eval-interval-ms", "200",

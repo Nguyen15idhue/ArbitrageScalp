@@ -206,8 +206,8 @@ type gateCfg struct {
 	// Net floors per execution mode (bp). Taker is only used when the expected
 	// net survives the spread it has to cross, which is what keeps a spike
 	// trade profitable instead of just fast.
-	MinNetTaker float64
-	MinNetMaker float64
+	MinNetTaker   float64
+	MinNetDefault float64
 }
 
 // symState guards one coin's dashboard fields. The worker that owns the coin is
@@ -686,7 +686,7 @@ func main() {
 	legTimeout := flag.Duration("leg-timeout", 8*time.Second, "trần tuyệt đối cho một chân")
 	evalMS := flag.Int("eval-interval-ms", 50, "khoảng cách tối thiểu giữa 2 lần đánh giá mỗi coin (ms)")
 	minNetTaker := flag.Float64("min-net-taker", 12, "net tối thiểu (bp) để vào bằng taker 2 chân")
-	minNetMaker := flag.Float64("min-net-maker", 5, "net tối thiểu (bp) để vào bằng maker 2 chân")
+	minNetDefault := flag.Float64("min-net-default", 8, "net tối thiểu (bp) cho chế độ mặc định perp-maker/spot-taker")
 	flag.Parse()
 
 	cfg, err := config.Load(".env")
@@ -810,7 +810,7 @@ func main() {
 		LegTimeout:        *legTimeout,
 		EvalIntervalMS:    *evalMS,
 		MinNetTaker:       *minNetTaker,
-		MinNetMaker:       *minNetMaker,
+		MinNetDefault:     *minNetDefault,
 	}
 	st := newStats(symbols, hub, gate)
 	st.runID = run.ID
@@ -1098,10 +1098,10 @@ func worker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, hub 
 		}
 		// Net floor per mode: a spike that only pays 4 bp after the spread is
 		// not worth taking just because it is fast.
-		mode, estNet, modeOK := pickMode(g, disloc, spotSpread, perp.SpreadBP())
+		mode, estNet, modeOK := pickMode(g, disloc, spotSpread, perp.SpreadBP(), spotTakerBP(sm))
 		if !modeOK {
-			st.skip(sym, fmt.Sprintf("net %.1fbp dưới sàn (taker %.0f / maker %.0f)",
-				estNet, g.MinNetTaker, g.MinNetMaker))
+			st.skip(sym, fmt.Sprintf("net %.1fbp dưới sàn (taker %.0f / mặc định %.0f)",
+				estNet, g.MinNetTaker, g.MinNetDefault))
 			continue
 		}
 		select {

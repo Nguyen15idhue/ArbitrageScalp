@@ -118,28 +118,28 @@ func TestNetEstimate(t *testing.T) {
 		d, ss, ps float64
 		want      float64
 	}{
-		{modeMakerBoth, 30, 30, 2, 30 - 10 - 2 - 2 - 0 - 1.5},
+		{modeMakerPerpTaker, 30, 30, 2, 30 - 10 - 2 - 5 - 2 - 15 - 1.5},
 		{modeTakerBoth, 30, 30, 2, 30 - 10 - 10 - 2 - 16 - 1.5},
 		{modeTakerBoth, 60, 30, 2, 60 - 10 - 10 - 2 - 16 - 1.5},
 	}
 	for _, c := range cases {
-		if got := netEstimate(c.mode, c.d, c.ss, c.ps); got != c.want {
+		if got := netEstimate(c.mode, c.d, c.ss, c.ps, 5); got != c.want {
 			t.Errorf("%v d=%.0f: nhan %.2f, can %.2f", c.mode, c.d, got, c.want)
 		}
 	}
 }
 
 func TestPickMode(t *testing.T) {
-	g := gateCfg{MinNetTaker: 12, MinNetMaker: 5}
-	mode, _, ok := pickMode(g, 30, 30, 2)
-	if !ok || mode != modeMakerBoth {
-		t.Fatalf("d=30: nhan %v ok=%v, can maker", mode, ok)
+	g := gateCfg{MinNetTaker: 25, MinNetDefault: 8}
+	mode, _, ok := pickMode(g, 60, 30, 2, 5)
+	if !ok || mode != modeMakerPerpTaker {
+		t.Fatalf("d=60: nhan %v ok=%v, can perp-maker/spot-taker", mode, ok)
 	}
-	mode, _, ok = pickMode(g, 60, 30, 2)
+	mode, _, ok = pickMode(g, 200, 30, 2, 5)
 	if !ok || mode != modeTakerBoth {
-		t.Fatalf("d=60: nhan %v ok=%v, can taker", mode, ok)
+		t.Fatalf("d=200: nhan %v ok=%v, can taker-both", mode, ok)
 	}
-	if _, _, ok := pickMode(g, 20, 30, 2); ok {
+	if _, _, ok := pickMode(g, 20, 30, 2, 5); ok {
 		t.Fatal("d=20 phai bi tu choi")
 	}
 }
