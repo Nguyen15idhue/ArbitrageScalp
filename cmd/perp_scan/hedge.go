@@ -1123,6 +1123,19 @@ func enterPerpMakerSpotTaker(ctx context.Context, btc *binance.TradeClient, mc *
 		return nil, false
 	}
 
+	// The perp may have taken seconds to fill. If the spot has moved with it,
+	// the dislocation we wanted is gone: buying now would pay the convergence.
+	// LDO filled the perp, spot ran 98 bp, and the hedged pair lost 75 bp.
+	if _, nowDisloc, _, _, e := sig.Evaluate(time.Now().UnixMilli()); e == nil {
+		if nowDisloc < g.MinDislocBP || nowDisloc < disloc-20 {
+			co, cerr := closeMarket(ctx, btc, sym, perpFill, si.QuantityPrecision)
+			cpx, cfee := orderFill(co, cerr, perp.Bid, perpFill)
+			st.recordAborted(sym, z, disloc, "perp", perpFill, pf, cpx, fee, cfee, "edge_gone", o.OrderID)
+			st.logAttempt(att("unwind", fmt.Sprintf("edge tan (disloc %.0f -> %.0f) — huỷ cặp", disloc, nowDisloc), o.OrderID))
+			return nil, false
+		}
+	}
+
 	// Re-check the book at the exact moment we are about to cross it. The gate
 	// read it before the order; AKE still slipped 46 bp because the book moved
 	// in the meantime. If it is no longer cheap, unwind instead of chasing.
