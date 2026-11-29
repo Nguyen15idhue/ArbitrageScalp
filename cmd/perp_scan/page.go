@@ -78,7 +78,7 @@ loadState();
 function statusOf(s,g){
  if(s.active)return['ACTIVE','b'];
  if((s.spot_age_ms===undefined||s.spot_age_ms<0)||(s.perp_age_ms===undefined||s.perp_age_ms<0))return['NO FEED','d'];
- if(!(s.z>=g.min_z&&s.z<=g.max_z))return['Z ngo?i','d'];
+ if(!(s.z>=g.min_z&&s.z<=g.max_z))return['Z ngoài','d'];
  if((s.trades||0)<g.min_trades_per_min)return['TRADES '+(s.trades||0),'w'];
  if(s.disloc_bp<g.min_disloc_bp)return['LOW BP','w'];
  if(s.spot_spread_bp>g.max_spot_spread_bp||s.perp_spread_bp>g.max_perp_spread_bp)return['SPREAD','w'];

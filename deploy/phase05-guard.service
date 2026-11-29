@@ -9,6 +9,11 @@ WorkingDirectory=/root/arbitragescale
 ExecStart=/usr/bin/python3 scripts/guard_phase05.py --duration 0 --interval 20
 Restart=on-failure
 RestartSec=10
+# Khong bao gio de runner chiem het 1 vCPU / RAM cua may: khi no bi livelock,
+# sshd va dashboard phai con thoi gian phan hoi de guard can thiep.
+CPUQuota=85%
+MemoryHigh=600M
+MemoryMax=750M
 # Guard exits 0 when it deliberately stops the branch (STOP file written),
 # so a real stop does not get restarted by systemd.
 SuccessExitStatus=SIGTERM SIGINT

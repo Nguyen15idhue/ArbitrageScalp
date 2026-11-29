@@ -29,7 +29,7 @@ if ! ./fitparams \
     -symbols-file data/universe.json \
     -minutes 2880 -eval-minutes 1440 \
     -min-opps-per-day 0 -min-sigma-bp 0 -limit 0 \
-    -seed-minutes 720 -min-disloc-bp 30 -min-z 2 -max-z 6 \
+    -seed-minutes 720 -min-disloc-bp 30 -min-z 1.5 -max-z 6 \
     -sleep 800ms -out "$NEXT" >>"$LOG" 2>&1; then
   log "fit lỗi -> giữ params cũ"
   rm -f "$NEXT"
@@ -53,8 +53,13 @@ log "đã thay params ($(python3 -c 'import json;print(len(json.load(open("data/
 active=$(curl -s --max-time 5 http://127.0.0.1:8080/api/summary \
   | python3 -c 'import json,sys;print(json.load(sys.stdin)["overview"]["active"])' 2>/dev/null || echo 1)
 if [ "$active" = "0" ]; then
-  pkill -x perpscan
-  log "restart perpscan để dùng params mới"
+  # Dừng guard trước rồi mới dừng runner, nếu không guard sẽ tự bật lại runner
+  # trong lúc file params đang được thay.
+  systemctl stop phase05-guard
+  pkill -INT -x perpscan
+  sleep 2
+  systemctl start phase05-guard
+  log "restart perpscan qua guard để dùng params mới"
 else
   log "đang có $active vị thế -> không restart, guard sẽ dùng params mới ở lần restart sau"
 fi

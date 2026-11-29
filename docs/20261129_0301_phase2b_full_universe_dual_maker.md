@@ -533,4 +533,87 @@ bị lưu sai bảng mã (`Tr?ng th?i…`). Đã sửa; quét lại toàn repo (
 (tương đương ~5,4 coin đồng thời), nhưng phân bố co cụm: phần lớn cơ hội đến
 từ vài đợt dislocation, giữa các đợt thì im. Cần ≥ 1 giờ quan sát để xác nhận.
 
+### 2026-11-29 04:00 — Sự cố 4: VPS treo sau ~6 phút chạy 444 coin
+
+**Triệu chứng:** dashboard timeout ngay cả khi gọi từ chính VPS
+(`local_http=000`), sau đó `sshd` cũng không gửi nổi banner SSH. Process
+`perpscan` **vẫn sống**, RAM còn 69 MB trống, **không** OOM, TCP vẫn mở.
+
+**Nguyên nhân:** livelock do tranh chấp khoá toàn cục trong hot path.
+
+| Chỗ | Tần suất |
+|---|---|
+| `stats.quote()` lấy `stats.mu` **write-lock** mỗi lần đánh giá mỗi coin | ~10.000 lần/s (444 coin × ~22/s) |
+| `stats.quote()` gọi `hub.TradesPerMin()` → thêm `rateMu` toàn cục | ~10.000 lần/s |
+| Handler `/api/symbols` giữ **read-lock** và lặp 444 coin | mỗi lần dashboard poll (2 s) |
+
+Go `RWMutex` ưu tiên writer, nên reader bị xếp sau hàng đợi writer → handler
+không lấy được khoá, CPU quay trong futex; trên 1 vCPU việc này bóp nghẹt cả
+`sshd`.
+
+**Cách sửa (đã deploy):**
+
+1. `symState{mu, v}` — mỗi coin một khoá riêng; worker của coin đó là writer duy
+   nhất nên hot path chỉ chạm khoá của chính nó.
+2. `TradesPerMin` ra khỏi hot path: worker tự đo **1 lần/giây** rồi ghi vào
+   `symStat`; dashboard đọc giá trị đã cache.
+3. `snapshot()` và `symbolPage()` copy từng coin rồi xử lý **ngoài** khoá; trang
+   coin không còn gọi hub.
+4. Thêm `--eval-interval-ms 100` (trước đây chặn ở 5 ms → ~10k lần đánh giá/s).
+5. systemd: `CPUQuota=85%`, `MemoryHigh=600M`, `MemoryMax=750M` — để dù có
+   livelock thì `sshd` và guard vẫn còn 15 % CPU để can thiệp.
+
+**Sau khi sửa:**
+
+| Chỉ số | Trước | Sau |
+|---|---|---|
+| CPU perpscan | 100 % (treo) | **39 %** |
+| RSS | — | 40 MB (limit 750 MB) |
+| Dashboard | timeout | **1,4–4,3 ms** |
+| Feed | — | 444/444 coin |
+| Attempts | 0 | **2 trong 10 phút đầu** (ở z = 2,0) |
+
+**Sự cố 5 — refit 04:00 đánh nhau với guard.** `refit.sh` cũ gọi
+`pkill -x perpscan` trong khi guard cũng đang giám sát và tự bật lại → hai
+process giành nhau. Đã sửa: refit dừng guard → dừng runner → thay params →
+bật guard; timer bật lại sau khi kiểm tra.
+
+### 2026-11-29 04:15 — Nới gate: chỉ hạ z, giữ nguyên phần kinh tế
+
+Chi phí một vòng (đo được, hai chân maker):
+
+```
+vào perp 2 bp + vào spot 0 bp + ra perp 2 bp + ra spot 0 bp = 4 bp
+trượt giá / leg risk                                        ≈ 5 bp
+thoát khi disloc còn 10 bp                                 = 10 bp
+──────────────────────────────────────────────────────────────────
+hoà vốn tính từ disloc lúc vào                              ≈ 19 bp
+```
+
+| Gate disloc | Net kỳ vọng | Kết luận |
+|---:|---:|---|
+| 30 bp | **+11 bp** | giữ |
+| 25 bp | +6 bp | biên mỏng |
+| 20 bp | +1 bp | **loại** — không đủ bù nhiễu |
+
+Replay trên 720 mẫu 1m của cả 444 coin (12 giờ, **không** có spread/trades nên
+là cận trên):
+
+| Cấu hình | Coin có cơ hội | Phút-coin/ngày | Episode/ngày |
+|---|---:|---:|---:|
+| z 2,0 · d30 (cũ) | 325 | 25 | 11 |
+| **z 1,5 · d30 (mới)** | 334 | **52** | **18** |
+| z 1,5 · d25 | 357 | 59 | 21 |
+| z 1,5 · d20 | 396 | 68 | 25 |
+| z 1,0 · d20 | 399 | 127 | 33 |
+
+**Quyết định:** hạ `min-z` 2,0 → **1,5** và `cooldown` 60 → **30 s** (gấp đôi số
+lần đặt trong cùng một episode, kinh tế mỗi lệnh không đổi). **Giữ nguyên**
+`min-disloc 30`, `max-spot-spread 40`, `min-disloc-to-spread 1,5` vì đó là sàn
+lợi nhuận/rủi ro; hạ tiếp chỉ làm net về 0 mà không thêm mẫu đáng kể.
+
+Cấu hình đang chạy: `444 coin · size $10 · 8 slot · z 1,5–6 · disloc ≥ 30 bp ·
+spread spot ≤ 40 bp · SNR 1,5 · trades ≥ 60/phút · cooldown 30 s`.
+
+
 

@@ -89,7 +89,7 @@ type fillRow struct {
 type stats struct {
 	mu    sync.RWMutex
 	start time.Time
-	syms  map[string]*symStat
+	syms  map[string]*symState
 	fills []fillRow
 	hub   *live.Hub
 	gate  gateCfg
@@ -151,102 +151,134 @@ type gateCfg struct {
 	EntryWait      time.Duration
 	RequoteWait    time.Duration
 	LegTimeout     time.Duration
+	// EvalIntervalMS bounds how often one coin is evaluated. 0 keeps the old
+	// behaviour of evaluating on every book update.
+	EvalIntervalMS int
+}
+
+// symState guards one coin's dashboard fields. The worker that owns the coin is
+// the only writer, so this replaces the single global lock that every evaluation
+// of every coin used to take: at 444 coins that was ~10k lock ops/s, and the
+// resulting convoy starved the HTTP handler and, on a 1 vCPU box, the whole
+// machine (dashboard and sshd both stopped answering).
+type symState struct {
+	mu sync.Mutex
+	v  symStat
 }
 
 func newStats(symbols []string, hub *live.Hub, gate gateCfg) *stats {
-	s := &stats{start: time.Now(), syms: map[string]*symStat{}, hub: hub, gate: gate}
+	s := &stats{start: time.Now(), syms: map[string]*symState{}, hub: hub, gate: gate}
 	for _, x := range symbols {
-		s.syms[x] = &symStat{Symbol: x}
+		s.syms[x] = &symState{v: symStat{Symbol: x}}
 	}
 	return s
 }
 
 func (s *stats) quote(sym string, z float64, spot, perp live.Quote, dislocBP float64) {
-	s.mu.Lock()
-	if v, ok := s.syms[sym]; ok {
-		v.Z = z
-		v.ZMS = time.Now().UnixMilli()
-		v.SpotMid, _ = spot.Mid().Float64()
-		v.PerpMid, _ = perp.Mid().Float64()
-		v.SpotSprdBp = spot.SpreadBP()
-		v.PerpSprdBp = perp.SpreadBP()
-		v.BasisBP = signal.BasisBP(spot, perp)
-		v.DislocBP = dislocBP
-		v.Trades = s.hub.TradesPerMin(sym, time.Now().UnixMilli())
-		v.LastError = ""
+	st := s.syms[sym]
+	if st == nil {
+		return
 	}
-	s.mu.Unlock()
+	spotMid, _ := spot.Mid().Float64()
+	perpMid, _ := perp.Mid().Float64()
+	spotSprd := spot.SpreadBP()
+	perpSprd := perp.SpreadBP()
+	basis := signal.BasisBP(spot, perp)
+	nowMS := time.Now().UnixMilli()
+	st.mu.Lock()
+	st.v.Z = z
+	st.v.ZMS = nowMS
+	st.v.SpotMid = spotMid
+	st.v.PerpMid = perpMid
+	st.v.SpotSprdBp = spotSprd
+	st.v.PerpSprdBp = perpSprd
+	st.v.BasisBP = basis
+	st.v.DislocBP = dislocBP
+	st.v.LastError = ""
+	st.mu.Unlock()
+}
+
+// trades caches one a second, written by the coin's own worker.
+func (s *stats) trades(sym string, n int) {
+	if st := s.syms[sym]; st != nil {
+		st.mu.Lock()
+		st.v.Trades = n
+		st.mu.Unlock()
+	}
 }
 
 func (s *stats) attempt(sym string) {
-	s.mu.Lock()
-	if v := s.syms[sym]; v != nil {
-		v.Attempts++
+	if st := s.syms[sym]; st != nil {
+		st.mu.Lock()
+		st.v.Attempts++
+		st.mu.Unlock()
 	}
-	s.mu.Unlock()
 }
 
 func (s *stats) zone(sym string, startMS int64) {
-	s.mu.Lock()
-	if v := s.syms[sym]; v != nil {
+	if st := s.syms[sym]; st != nil {
+		var ms int64
 		if startMS > 0 {
-			v.ZoneMS = time.Now().UnixMilli() - startMS
-		} else {
-			v.ZoneMS = 0
+			ms = time.Now().UnixMilli() - startMS
 		}
+		st.mu.Lock()
+		st.v.ZoneMS = ms
+		st.mu.Unlock()
 	}
-	s.mu.Unlock()
 }
 
 func (s *stats) inZone(sym string) {
-	s.mu.Lock()
-	if v := s.syms[sym]; v != nil {
-		v.InZone++
+	if st := s.syms[sym]; st != nil {
+		st.mu.Lock()
+		st.v.InZone++
+		st.mu.Unlock()
 	}
-	s.mu.Unlock()
 }
 
 func (s *stats) activeOn(sym string, entry decimal.Decimal, tOpenMS int64, dislocBP float64, orderID int64) {
-	s.mu.Lock()
-	if v := s.syms[sym]; v != nil {
-		v.Active = true
-		v.EntryPx = entry.String()
-		v.EntryMS = tOpenMS
-		v.EntryDisloc = dislocBP
-		v.EntryOrderID = orderID
+	if st := s.syms[sym]; st != nil {
+		px := entry.String()
+		st.mu.Lock()
+		st.v.Active = true
+		st.v.EntryPx = px
+		st.v.EntryMS = tOpenMS
+		st.v.EntryDisloc = dislocBP
+		st.v.EntryOrderID = orderID
+		st.mu.Unlock()
 	}
-	s.mu.Unlock()
 }
 
 func (s *stats) activeOff(sym string) {
-	s.mu.Lock()
-	if v := s.syms[sym]; v != nil {
-		v.Active = false
-		v.EntryPx = ""
-		v.EntryMS = 0
-		v.EntryOrderID = 0
+	if st := s.syms[sym]; st != nil {
+		st.mu.Lock()
+		st.v.Active = false
+		st.v.EntryPx = ""
+		st.v.EntryMS = 0
+		st.v.EntryOrderID = 0
+		st.mu.Unlock()
 	}
-	s.mu.Unlock()
 }
 
 func (s *stats) error(sym, msg string) {
-	s.mu.Lock()
-	if v := s.syms[sym]; v != nil {
-		v.LastError = msg
+	if st := s.syms[sym]; st != nil {
+		st.mu.Lock()
+		st.v.LastError = msg
+		st.mu.Unlock()
 	}
-	s.mu.Unlock()
 }
 
 func (s *stats) fill(sym string, r fillRow) {
-	s.mu.Lock()
-	if v := s.syms[sym]; v != nil {
-		v.Fills++
-		v.Markout10 = r.Markout10
-		v.Markout60 = r.Markout60
-		v.TTFms = r.TTFms
-		v.LastFillMS = r.Time
-		v.Active = false
+	if st := s.syms[sym]; st != nil {
+		st.mu.Lock()
+		st.v.Fills++
+		st.v.Markout10 = r.Markout10
+		st.v.Markout60 = r.Markout60
+		st.v.TTFms = r.TTFms
+		st.v.LastFillMS = r.Time
+		st.v.Active = false
+		st.mu.Unlock()
 	}
+	s.mu.Lock()
 	s.fills = append(s.fills, r)
 	if len(s.fills) > 200 {
 		s.fills = append([]fillRow(nil), s.fills[len(s.fills)-200:]...)
@@ -255,13 +287,13 @@ func (s *stats) fill(sym string, r fillRow) {
 }
 
 func (s *stats) snapshot() map[string]any {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	syms := make([]symStat, 0, len(s.syms))
 	nowMS := time.Now().UnixMilli()
-	var attempts, fills, active, inZone int
-	var sum10, sum60, sumNet float64
-	for _, v := range s.syms {
+	syms := make([]symStat, 0, len(s.syms))
+	var attempts, fills, active, inZone, okCount int
+	for _, st := range s.syms {
+		st.mu.Lock()
+		v := st.v
+		st.mu.Unlock()
 		if q, ok := s.hub.Spot(v.Symbol); ok {
 			v.SpotAgeMS = q.AgeMS(nowMS)
 		} else {
@@ -272,7 +304,10 @@ func (s *stats) snapshot() map[string]any {
 		} else {
 			v.PerpAgeMS = -1
 		}
-		syms = append(syms, *v)
+		if v.SpotAgeMS >= 0 && v.PerpAgeMS >= 0 {
+			okCount++
+		}
+		syms = append(syms, v)
 		attempts += v.Attempts
 		fills += v.Fills
 		if v.Active {
@@ -282,27 +317,27 @@ func (s *stats) snapshot() map[string]any {
 			inZone++
 		}
 	}
-	for _, f := range s.fills {
+	s.mu.RLock()
+	fl := append([]fillRow(nil), s.fills...)
+	life := s.lifetime
+	rest := s.mexcRest
+	s.mu.RUnlock()
+
+	var sum10, sum60, sumNet float64
+	for _, f := range fl {
 		sum10 += f.Markout10
 		sum60 += f.Markout60
 		sumNet += f.NetBP
 	}
-	okCount := 0
-	for _, v := range syms {
-		if v.SpotAgeMS >= 0 && v.PerpAgeMS >= 0 {
-			okCount++
-		}
-	}
-	fl := append([]fillRow(nil), s.fills...)
 	sort.Slice(fl, func(i, j int) bool { return fl[i].Time > fl[j].Time })
 	fillRate := 0.0
 	if attempts > 0 {
 		fillRate = float64(fills) / float64(attempts) * 100
 	}
 	avg10, avg60, avgNet := 0.0, 0.0, 0.0
-	if len(s.fills) > 0 {
-		avg10, avg60 = sum10/float64(len(s.fills)), sum60/float64(len(s.fills))
-		avgNet = sumNet / float64(len(s.fills))
+	if len(fl) > 0 {
+		avg10, avg60 = sum10/float64(len(fl)), sum60/float64(len(fl))
+		avgNet = sumNet / float64(len(fl))
 	}
 	return map[string]any{
 		"overview": map[string]any{
@@ -310,8 +345,8 @@ func (s *stats) snapshot() map[string]any {
 			"z_in_zone": inZone, "attempts": attempts, "fills": fills,
 			"fill_rate": fillRate, "active": active, "avg_markout10": avg10, "avg_markout60": avg60, "avg_net_bp": avgNet,
 			"uptime_s":       int(time.Since(s.start).Seconds()),
-			"lifetime_fills": s.Fills, "lifetime_avg_net_bp": s.AvgNet, "lifetime_net_usdt": s.SumUSDT,
-			"hedge_fails": s.HedgeFails, "waterfall": s.waterfall(),
+			"lifetime_fills": life.Fills, "lifetime_avg_net_bp": life.AvgNet, "lifetime_net_usdt": life.SumUSDT,
+			"hedge_fails": life.HedgeFails, "waterfall": s.waterfall(),
 			"gate": map[string]any{
 				"min_z": s.gate.MinZ, "max_z": s.gate.MaxZ, "min_disloc_bp": s.gate.MinDislocBP,
 				"cooldown_s": int(s.gate.Cooldown.Seconds()), "max_active": s.gate.MaxActive,
@@ -320,7 +355,7 @@ func (s *stats) snapshot() map[string]any {
 			},
 		},
 		"feed":      s.hub.Health(time.Now().UnixMilli()),
-		"mexc_rest": s.mexcRest,
+		"mexc_rest": rest,
 		"positions": openPositions(syms),
 		"fills":     fl,
 	}
@@ -342,12 +377,13 @@ func (s *stats) symbolPage(page, per int, sortKey, dir, filter, q string) map[st
 	if page < 1 {
 		page = 1
 	}
-	s.mu.RLock()
 	gate := s.gate
 	nowMS := time.Now().UnixMilli()
 	rows := make([]symStat, 0, len(s.syms))
-	for _, v := range s.syms {
-		c := *v
+	for _, st := range s.syms {
+		st.mu.Lock()
+		c := st.v
+		st.mu.Unlock()
 		if qq, ok := s.hub.Spot(c.Symbol); ok {
 			c.SpotAgeMS = qq.AgeMS(nowMS)
 		} else {
@@ -358,10 +394,8 @@ func (s *stats) symbolPage(page, per int, sortKey, dir, filter, q string) map[st
 		} else {
 			c.PerpAgeMS = -1
 		}
-		c.Trades = s.hub.TradesPerMin(c.Symbol, nowMS)
 		rows = append(rows, c)
 	}
-	s.mu.RUnlock()
 
 	counts := map[string]int{"all": len(rows)}
 	for _, r := range rows {
@@ -528,6 +562,7 @@ func main() {
 	entryWait := flag.Duration("entry-wait", 5*time.Second, "giữ maker 2 chân trước khi re-quote")
 	requoteWait := flag.Duration("requote-wait", 3*time.Second, "giữ maker sau re-quote trước khi taker")
 	legTimeout := flag.Duration("leg-timeout", 8*time.Second, "trần tuyệt đối cho một chân")
+	evalMS := flag.Int("eval-interval-ms", 100, "khoảng cách tối thiểu giữa 2 lần đánh giá mỗi coin (ms)")
 	flag.Parse()
 
 	cfg, err := config.Load(".env")
@@ -649,6 +684,7 @@ func main() {
 		EntryWait:         *entryWait,
 		RequoteWait:       *requoteWait,
 		LegTimeout:        *legTimeout,
+		EvalIntervalMS:    *evalMS,
 	}
 	st := newStats(symbols, hub, gate)
 	st.runID = run.ID
@@ -831,7 +867,8 @@ func worker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, hub 
 	}
 
 	fills := 0
-	var lastAttemptMS, lastEvalMS, zoneStart, lastInMS, staleSinceMS int64
+	var lastAttemptMS, lastEvalMS, zoneStart, lastInMS, staleSinceMS, tradesMS int64
+	var tradesPerMin int
 	for ctx.Err() == nil && fills < g.PerSymbol {
 		if fileExists(g.KillFile) {
 			st.error(sym, "file STOP tồn tại — dừng")
@@ -846,8 +883,10 @@ func worker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, hub 
 		case <-time.After(500 * time.Millisecond):
 		}
 		now := time.Now()
-		// Cap evaluation rate so one very busy book cannot monopolise the CPU.
-		if now.UnixMilli()-lastEvalMS < 5 {
+		// Cap the evaluation rate per coin. At 444 coins the old 5 ms cap allowed
+		// ~10k evaluations/s, which on one vCPU left nothing for the HTTP server.
+		// 100 ms still catches a dislocation long before it decays.
+		if g.EvalIntervalMS > 0 && now.UnixMilli()-lastEvalMS < int64(g.EvalIntervalMS) {
 			continue
 		}
 		lastEvalMS = now.UnixMilli()
@@ -896,7 +935,15 @@ func worker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, hub 
 			continue
 		}
 		st.inZone(sym)
-		if g.MinTradesPerMin > 0 && hub.TradesPerMin(sym, now.UnixMilli()) < g.MinTradesPerMin {
+		// Trades per minute is refreshed once a second by this coin's own worker
+		// and cached for the dashboard, instead of hitting the shared rate map on
+		// every evaluation (that was ~10k lock ops/s at 444 coins).
+		if nowMS := now.UnixMilli(); nowMS-tradesMS >= 1000 {
+			tradesPerMin = hub.TradesPerMin(sym, nowMS)
+			tradesMS = nowMS
+			st.trades(sym, tradesPerMin)
+		}
+		if g.MinTradesPerMin > 0 && tradesPerMin < g.MinTradesPerMin {
 			continue
 		}
 		if disloc < g.MinDislocBP || now.UnixMilli()-lastAttemptMS < g.Cooldown.Milliseconds() {

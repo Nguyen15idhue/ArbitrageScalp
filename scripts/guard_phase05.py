@@ -51,12 +51,12 @@ API = "http://127.0.0.1:8080/api/summary"
 
 # Entry gate must match what the runner was started with.
 GATE = {
-    "min-z": "2.0",
+    "min-z": "1.5",
     "max-z": "6.0",
     "min-disloc-bp": "30",
 }
 MAX_ACTIVE = "8"
-COOLDOWN = "60s"
+COOLDOWN = "30s"
 SIZE = "10"
 PER_SYMBOL = "50"
 MINUTES = "480"
@@ -245,6 +245,7 @@ def restart() -> None:
            "--min-disloc-to-spread", "1.5", "--min-trades-per-min", "60",
            "--min-top-mult", "1.5", "--max-entry-slip-bp", "5",
            "--entry-wait", "5s", "--requote-wait", "3s", "--leg-timeout", "8s",
+           "--eval-interval-ms", "100",
            "--target-bp", "18", "--stop-bp", "15", "--stop-sigma", "1.2", "--max-hold", "30m",
            "--hedge", "--min-residual-bp", "10", "--target-net-bp", "25",
            "--basis-stop-bp", "15", "--spot-exit-wait", "30s",
