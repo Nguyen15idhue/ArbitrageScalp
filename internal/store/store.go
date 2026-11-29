@@ -24,9 +24,23 @@ type Attempt struct {
 	Z         float64
 	DislocBP  float64
 	LatencyMS int64
-	Result    string // filled | miss | reject
+	Result    string // filled | miss | reject | unwind
 	OrderID   int64
 	Reason    string
+
+	// Diagnostics for the entry ladder: what price we saw, what we sent, and
+	// which leg filled first. Without these the dashboard can only say "miss",
+	// which is how 11 attempts were spent without knowing why nothing filled.
+	Mode      string
+	PxTouch   string
+	PxUsed    string
+	SpotTouch string
+	SpotUsed  string
+	Improved  bool
+	Fallback  bool
+	LegFirst  string
+	LegGapMS  int64
+	TakerLegs int
 }
 
 // Position is one round trip. In Phase 2 it holds four legs: perp sell,
@@ -201,6 +215,16 @@ var migrations = []string{
 	`ALTER TABLE positions ADD COLUMN leg_gap_ms INTEGER`,
 	`ALTER TABLE positions ADD COLUMN taker_legs INTEGER DEFAULT 0`,
 	`ALTER TABLE positions ADD COLUMN spot_entry_maker INTEGER DEFAULT 1`,
+	`ALTER TABLE attempts ADD COLUMN mode TEXT`,
+	`ALTER TABLE attempts ADD COLUMN px_touch TEXT`,
+	`ALTER TABLE attempts ADD COLUMN px_used TEXT`,
+	`ALTER TABLE attempts ADD COLUMN spot_px_touch TEXT`,
+	`ALTER TABLE attempts ADD COLUMN spot_px_used TEXT`,
+	`ALTER TABLE attempts ADD COLUMN improved INTEGER DEFAULT 0`,
+	`ALTER TABLE attempts ADD COLUMN fallback INTEGER DEFAULT 0`,
+	`ALTER TABLE attempts ADD COLUMN leg_first TEXT`,
+	`ALTER TABLE attempts ADD COLUMN leg_gap_ms INTEGER DEFAULT 0`,
+	`ALTER TABLE attempts ADD COLUMN taker_legs INTEGER DEFAULT 0`,
 }
 
 // Open creates or opens the database and applies the schema.
@@ -238,10 +262,20 @@ func (s *Store) StartRun(runID string, startedMS int64, mode string, paramsMS in
 }
 
 func (s *Store) AddAttempt(a Attempt) error {
+	b2i := func(b bool) int {
+		if b {
+			return 1
+		}
+		return 0
+	}
 	_, err := s.db.Exec(
-		`INSERT INTO attempts(run_id, coin, t_ms, z, disloc_bp, latency_ms, result, order_id, reason)
-		 VALUES(?,?,?,?,?,?,?,?,?)`,
-		a.RunID, a.Coin, a.TMS, a.Z, a.DislocBP, a.LatencyMS, a.Result, a.OrderID, a.Reason)
+		`INSERT INTO attempts(run_id, coin, t_ms, z, disloc_bp, latency_ms, result, order_id, reason,
+		                      mode, px_touch, px_used, spot_px_touch, spot_px_used,
+		                      improved, fallback, leg_first, leg_gap_ms, taker_legs)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		a.RunID, a.Coin, a.TMS, a.Z, a.DislocBP, a.LatencyMS, a.Result, a.OrderID, a.Reason,
+		a.Mode, a.PxTouch, a.PxUsed, a.SpotTouch, a.SpotUsed,
+		b2i(a.Improved), b2i(a.Fallback), a.LegFirst, a.LegGapMS, a.TakerLegs)
 	return err
 }
 

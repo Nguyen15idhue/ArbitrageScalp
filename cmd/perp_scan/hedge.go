@@ -61,6 +61,7 @@ type pairEntry struct {
 	spotSlipBP       float64
 	basisEntry       float64
 	reason           string
+	mode             string
 }
 
 // buySpot sends a market buy for exactly qty (already rounded to lot). Kept for
@@ -383,7 +384,8 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 		}
 	}
 
-	perpPx := insideTick(floorToTick(perp.Ask, tick), tick, perp.Bid, false)
+	perpTouch := floorToTick(perp.Ask, tick)
+	perpPx := insideTick(perpTouch, tick, perp.Bid, false)
 	if perpPx.IsZero() {
 		return nil, false
 	}
@@ -391,7 +393,8 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 	if perpQty.Mul(perpPx).LessThan(minNotional) {
 		perpQty = ceilStep(minNotional.Div(perpPx), step)
 	}
-	spotPx := insideTick(spot.Bid, quoteTick(spot.Bid), spot.Ask, true)
+	spotTouch := spot.Bid
+	spotPx := insideTick(spotTouch, quoteTick(spotTouch), spot.Ask, true)
 	spotQty := floorStep(perpQty, sm.lot)
 	if spotQty.IsZero() || spotPx.IsZero() {
 		return nil, false
@@ -401,7 +404,25 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 	}
 
 	st.attempt(sym)
-	ent := &pairEntry{perpPx: perpPx, spotPx: spotPx, basisEntry: signal.BasisBP(spot, perp)}
+	ent := &pairEntry{perpPx: perpPx, spotPx: spotPx, basisEntry: signal.BasisBP(spot, perp), mode: "dual-maker"}
+	// Diagnostics: record the touch, the price actually sent, whether the
+	// improvement survived, and which leg filled first. Without this an attempt
+	// can only report "miss", which is how 11 attempts were spent guessing.
+	var spotFallback, perpFallback bool
+	var legFirst string
+	var legGapMS int64
+	att := func(result, reason string, orderID int64) store.Attempt {
+		return store.Attempt{
+			RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z, DislocBP: disloc,
+			Result: result, Reason: reason, OrderID: orderID,
+			Mode:    ent.mode,
+			PxTouch: perpTouch.String(), PxUsed: perpPx.String(),
+			SpotTouch: spotTouch.String(), SpotUsed: spotPx.String(),
+			Improved: !perpPx.Equal(perpTouch) || !spotPx.Equal(spotTouch),
+			Fallback: spotFallback || perpFallback,
+			LegFirst: legFirst, LegGapMS: legGapMS, TakerLegs: ent.takerLegs,
+		}
+	}
 	// The spot order goes first: if MEXC rejects it nothing is at risk yet.
 	sID := fmt.Sprintf("eb-%s-%d", sym, time.Now().UnixMilli())
 	placeSpot := func(px decimal.Decimal, id string) (*mexc.Order, error) {
@@ -415,11 +436,11 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 		// The improved price was rejected (step not aligned): fall back to the
 		// plain touch rather than losing the attempt.
 		spotPx = spot.Bid
+		spotFallback = true
 		sOrd, sErr = placeSpot(spotPx, sID+"r")
 	}
 	if sErr != nil {
-		st.logAttempt(store.Attempt{RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z,
-			DislocBP: disloc, Result: "reject", Reason: "spot maker: " + sErr.Error()})
+		st.logAttempt(att("reject", "spot maker: "+sErr.Error(), 0))
 		return nil, false
 	}
 	ent.spotIDs = append(ent.spotIDs, sOrd.OrderID)
@@ -435,6 +456,7 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 	if pErr != nil {
 		if plain := floorToTick(perp.Ask, tick); !plain.IsZero() && !plain.Equal(perpPx) {
 			perpPx = plain
+			perpFallback = true
 			pOrd, pErr = placePerp(perpPx)
 		}
 	}
@@ -445,8 +467,7 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 			_, _, _, _, _ = sellSpotMarket(ctx, mc, sym, sf, spot.Mid())
 		}
 		st.error(sym, pErr.Error())
-		st.logAttempt(store.Attempt{RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z,
-			DislocBP: disloc, Result: "reject", Reason: "perp: " + pErr.Error()})
+		st.logAttempt(att("reject", "perp: "+pErr.Error(), 0))
 		return nil, false
 	}
 	ent.perpID = pOrd.OrderID
@@ -457,6 +478,18 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 
 	// Phase 1: hold both maker orders.
 	pFill, sFill, pPx, sPx, tP, tS := pollPair(ctx, btc, mc, sym, pOrd.OrderID, sOrd.OrderID, g.EntryWait)
+	switch {
+	case pFill.IsPositive() && !sFill.IsPositive():
+		legFirst = "perp"
+	case sFill.IsPositive() && !pFill.IsPositive():
+		legFirst = "spot"
+	}
+	if tP > 0 && tS > 0 {
+		legGapMS = tP - tS
+		if legGapMS < 0 {
+			legGapMS = -legGapMS
+		}
+	}
 	if pFill.IsPositive() && sFill.IsPositive() {
 		return finishEntry(ctx, btc, mc, st, ent, sm, sym, spot, perp, g, si, pFill, sFill, pPx, sPx, tP, tS)
 	}
@@ -559,8 +592,7 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 				_, _ = closeMarket(ctx, btc, sym, pFill, si.QuantityPrecision)
 				st.hedgeFail()
 				st.error(sym, "hedge fail: "+errText(herr))
-				st.logAttempt(store.Attempt{RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z,
-					DislocBP: disloc, Result: "reject", Reason: "hedge fail"})
+				st.logAttempt(att("reject", "hedge fail: spot market", pOrd.OrderID))
 				return nil, false
 			}
 			sFill, sPx, ent.spotFee = f, px, fee
@@ -572,9 +604,9 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 				_, _ = closeMarket(ctx, btc, sym, pFill, si.QuantityPrecision)
 			}
 			_ = closeO
-			st.logAttempt(store.Attempt{RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z,
-				DislocBP: disloc, Result: "unwind", OrderID: pOrd.OrderID,
-				Reason: fmt.Sprintf("perp filled, spot not; disloc %.1f < %.0f", nowDisloc, g.MinDislocBP)})
+			st.logAttempt(att("unwind",
+				fmt.Sprintf("perp filled, spot not; disloc %.1f < %.0f", nowDisloc, g.MinDislocBP),
+				pOrd.OrderID))
 			return nil, false
 		}
 	case actCompletePerp, actUnwindSpot:
@@ -589,8 +621,7 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 			if oerr != nil {
 				_, _, _, _, _ = sellSpotMarket(ctx, mc, sym, sFill, spNow.Bid)
 				st.hedgeFail()
-				st.logAttempt(store.Attempt{RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z,
-					DislocBP: disloc, Result: "reject", Reason: "hedge fail: " + oerr.Error()})
+				st.logAttempt(att("reject", "hedge fail: perp market: "+oerr.Error(), 0))
 				return nil, false
 			}
 			_ = px
@@ -609,16 +640,14 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 		} else {
 			ent.reason = "disloc_gone"
 			_, _, _, _, _ = sellSpotMarket(ctx, mc, sym, sFill, spNow.Bid)
-			st.logAttempt(store.Attempt{RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z,
-				DislocBP: disloc, Result: "unwind",
-				Reason: fmt.Sprintf("spot filled, perp not; disloc %.1f < %.0f", nowDisloc, g.MinDislocBP)})
+			st.logAttempt(att("unwind",
+				fmt.Sprintf("spot filled, perp not; disloc %.1f < %.0f", nowDisloc, g.MinDislocBP), 0))
 			return nil, false
 		}
 	default:
 		// Both orders were cancelled above and neither filled.
-		st.logAttempt(store.Attempt{RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z,
-			DislocBP: disloc, Result: "miss", OrderID: pOrd.OrderID,
-			Reason: fmt.Sprintf("no fill trong %s + %s", g.EntryWait, g.RequoteWait)})
+		st.logAttempt(att("miss",
+			fmt.Sprintf("no fill trong %s + %s", g.EntryWait, g.RequoteWait), pOrd.OrderID))
 		return nil, false
 	}
 
