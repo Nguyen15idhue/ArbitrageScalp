@@ -1468,6 +1468,19 @@ func (s *stats) fillsCount() int {
 }
 
 // waterfall returns the PnL attribution over the last hedged pairs.
+// slipFloor returns the slippage to assume for a coin: the live depth walk at
+// signal time and the coin's own recent realised slippage, whichever is worse.
+// Without this the gate keeps assuming a 5 bp book that never fills that well.
+func (s *stats) slipFloor(sym string, live float64) float64 {
+	if s.db == nil {
+		return live
+	}
+	if avg, n, err := s.db.SlipHistory(sym, 10); err == nil && n >= 3 && avg > live {
+		return avg
+	}
+	return live
+}
+
 // recentAttempts is the raw entry log, failures included.
 func (s *stats) recentAttempts(n int) []store.Attempt {
 	if s.db == nil {

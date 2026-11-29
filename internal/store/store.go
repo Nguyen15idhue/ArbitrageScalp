@@ -459,6 +459,24 @@ func (s *Store) RecentAttempts(limit int) ([]Attempt, error) {
 	return out, rows.Err()
 }
 
+// SlipHistory averages the realised spot slippage of the last n pairs of one
+// coin. The live depth reading is optimistic: it is taken before the order is
+// sent, and AKE still slipped 24 bp per side on a book that looked fine.
+func (s *Store) SlipHistory(sym string, n int) (float64, int, error) {
+	if n <= 0 {
+		n = 10
+	}
+	var avg *float64
+	var cnt int
+	err := s.db.QueryRow(`SELECT AVG((COALESCE(spot_slip_entry_bp,0)+COALESCE(spot_slip_exit_bp,0))/2), COUNT(*)
+		FROM (SELECT * FROM positions WHERE coin=? AND status='closed'
+		      ORDER BY t_close_ms DESC LIMIT ?)`, sym, n).Scan(&avg, &cnt)
+	if err != nil || avg == nil {
+		return 0, 0, err
+	}
+	return *avg, cnt, nil
+}
+
 // RecentClosed returns the latest closed round trips, newest first.
 func (s *Store) RecentClosed(limit int) ([]Position, error) {
 	if limit <= 0 {

@@ -213,8 +213,13 @@ func buySpot(ctx context.Context, mc *mexc.Client, sym string, qty decimal.Decim
 // piece is sold, so the spot leg always ends flat.
 func sellSpotExit(ctx context.Context, mc *mexc.Client, sym string, qty, lot, ask, mid decimal.Decimal, wait time.Duration) (filled, px, fee decimal.Decimal, orderIDs []string, err error) {
 	remaining := floorStep(qty, lot)
-	if free := spotFree(ctx, mc, strings.TrimSuffix(sym, "USDT")); free.IsPositive() && free.LessThan(remaining) {
-		remaining = floorStep(free, lot)
+	if free := spotFree(ctx, mc, strings.TrimSuffix(sym, "USDT")); free.IsPositive() {
+		// Keep a hair of the balance: the buy commission is taken in the base
+		// asset, so selling the exact free amount still trips 30005.
+		safe := floorStep(free.Mul(decimal.NewFromFloat(0.999)), lot)
+		if safe.LessThan(remaining) {
+			remaining = safe
+		}
 	}
 	if remaining.IsZero() {
 		return decimal.Zero, decimal.Zero, decimal.Zero, nil, nil
@@ -878,6 +883,13 @@ func enterTakerPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clie
 			st.skip(sym, fmt.Sprintf("depth slip %.1fbp cho taker", bp))
 			return nil, false
 		}
+		fees := spotTakerBP(sm) + perpTakerFee + perpMakerFee
+		slip := st.slipFloor(sym, bp)
+		round := (slip + slip + fees + exitResidualBP + slipBufferBP) * 1.3
+		if disloc < round {
+			st.skip(sym, fmt.Sprintf("chi phi vong %.0fbp > disloc %.0fbp", round, disloc))
+			return nil, false
+		}
 	}
 
 	perpQty, spotQty, okQty := pairQty(g.Size, perp.Bid, step, sm.lot, minNotional)
@@ -1014,7 +1026,8 @@ func enterPerpMakerSpotTaker(ctx context.Context, btc *binance.TradeClient, mc *
 		// again on the way out, pay the real taker fee, give up the residual we
 		// always leave, and require a 30 % margin.
 		fees := spotTakerBP(sm) + 2*perpMakerFee
-		round := (bp + bp + fees + exitResidualBP + slipBufferBP) * 1.3
+		slip := st.slipFloor(sym, bp)
+		round := (slip + slip + fees + exitResidualBP + slipBufferBP) * 1.3
 		if disloc < round {
 			st.skip(sym, fmt.Sprintf("chi phí vòng %.0fbp > disloc %.0fbp", round, disloc))
 			return nil, false
@@ -1328,8 +1341,11 @@ func sellSpotMarket(ctx context.Context, mc *mexc.Client, sym string, qty, mid d
 	if !qty.IsPositive() {
 		return decimal.Zero, decimal.Zero, decimal.Zero, "", nil
 	}
-	if free := spotFree(ctx, mc, strings.TrimSuffix(sym, "USDT")); free.IsPositive() && free.LessThan(qty) {
-		qty = free
+	if free := spotFree(ctx, mc, strings.TrimSuffix(sym, "USDT")); free.IsPositive() {
+		safe := floorStep(free.Mul(decimal.NewFromFloat(0.999)), decimal.New(1, -8))
+		if safe.LessThan(qty) {
+			qty = safe
+		}
 	}
 	o, err := mc.PlaceOrder(ctx, mexc.OrderRequest{
 		Symbol: sym, Side: "SELL", Type: "MARKET", Quantity: qty.String(),
