@@ -27,10 +27,14 @@ input,select{background:var(--p);border:1px solid var(--l);color:var(--t);border
 .pg{display:flex;gap:6px;align-items:center;margin:8px 0;font-size:13px;color:var(--d)}
 .pg button{background:var(--p);border:1px solid var(--l);color:var(--t);border-radius:6px;padding:3px 9px;cursor:pointer}
 .pg button:disabled{opacity:.35;cursor:default}
-.err{color:var(--bad);font-size:12px;margin-top:10px;word-break:break-word}footer{color:var(--d);font-size:12px;padding:12px 22px 30px;max-width:1500px;margin:auto}
+.err{color:var(--bad);font-size:12px;margin-top:10px;word-break:break-word}
+.alert{margin:10px 0 0;padding:9px 12px;border-radius:9px;border:1px solid var(--l);font-size:13px;display:none}
+.alert.warn{border-color:var(--w);color:var(--w)}.alert.halt{border-color:var(--bad);color:var(--bad);font-weight:600}
+.alert.info{border-color:var(--ok);color:var(--ok)}footer{color:var(--d);font-size:12px;padding:12px 22px 30px;max-width:1500px;margin:auto}
 </style></head><body><header><div><h1>Phase 2B — Perp + Spot Dual Maker</h1><small id="sub">đang tải…</small></div><small id="clock"></small></header>
 <main>
 <div class="grid" id="cards"></div>
+<div class="alert" id="alert"></div>
 <div class="feed" id="feed">đang kiểm tra feed…</div>
 <div class="feed" style="margin-top:8px"><span id="gate" class="d">Gate: …</span></div>
 
@@ -142,6 +146,11 @@ async function tick(){
    card('Taker leg',fmt(w.taker_leg_share,0)+'%',w.taker_leg_share<=25?'ok':'bad'),
    card('Leg gap',fmt(w.leg_gap_ms,0)+' ms',w.leg_gap_ms<=500?'ok':'w')
   ].join('');
+  const a=d.alert||{};
+  const fresh=a.msg&&a.ts_ms&&(Date.now()-a.ts_ms)<30*60*1000;
+  if(fresh){const el=$('alert');el.style.display='block';el.className='alert '+(a.level||'warn');
+    el.textContent=(a.level==='halt'?'?? NG?NG V?O L?NH M?I ? ':'')+a.msg+' ? '+new Date(a.ts_ms).toLocaleTimeString('vi-VN')}
+  else{$('alert').style.display='none'}
   $('gate').textContent='Gate: '+fmt(g.min_z,1)+' ≤ z ≤ '+fmt(g.max_z,1)+' · disloc ≥ '+fmt(g.min_disloc_bp,0)+'bp · spread tối thiểu '+fmt(g.min_disloc_to_spread,1)+'× · cooldown '+Math.round((g.cooldown_s||0))+'s · tối đa '+g.max_active+' vị thế';
   const sAge=f.spot_last_age_ms,pAge=f.perp_last_age_ms;
   const bad=x=>x<0||x>5000;

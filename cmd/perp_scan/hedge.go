@@ -464,7 +464,7 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 		// The perp leg never existed: flatten whatever spot filled right away.
 		sf, _ := cancelSpot(ctx, mc, sym, sOrd.OrderID)
 		if sf.IsPositive() {
-			_, _, _, _, _ = sellSpotMarket(ctx, mc, sym, sf, spot.Mid())
+			unwindSpot(ctx, mc, st, sym, sf, spot.Mid())
 		}
 		st.error(sym, pErr.Error())
 		st.logAttempt(att("reject", "perp: "+pErr.Error(), 0))
@@ -619,7 +619,7 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 				NewClientOrderID: fmt.Sprintf("eph-%s-%d", sym, time.Now().UnixMilli()),
 			})
 			if oerr != nil {
-				_, _, _, _, _ = sellSpotMarket(ctx, mc, sym, sFill, spNow.Bid)
+				unwindSpot(ctx, mc, st, sym, sFill, spNow.Bid)
 				st.hedgeFail()
 				st.logAttempt(att("reject", "hedge fail: perp market: "+oerr.Error(), 0))
 				return nil, false
@@ -627,7 +627,7 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 			_ = px
 			f := waitFill(ctx, btc, sym, o.OrderID, 2*time.Second)
 			if f == nil || !f.Executed().IsPositive() {
-				_, _, _, _, _ = sellSpotMarket(ctx, mc, sym, sFill, spNow.Bid)
+				unwindSpot(ctx, mc, st, sym, sFill, spNow.Bid)
 				st.hedgeFail()
 				return nil, false
 			}
@@ -639,7 +639,9 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 			tP = time.Now().UnixMilli()
 		} else {
 			ent.reason = "disloc_gone"
-			_, _, _, _, _ = sellSpotMarket(ctx, mc, sym, sFill, spNow.Bid)
+			if !unwindSpot(ctx, mc, st, sym, sFill, spNow.Bid) {
+				ent.reason = "unwind_failed"
+			}
 			st.logAttempt(att("unwind",
 				fmt.Sprintf("spot filled, perp not; disloc %.1f < %.0f", nowDisloc, g.MinDislocBP), 0))
 			return nil, false
@@ -756,6 +758,24 @@ func waitSpotFill(ctx context.Context, mc *mexc.Client, sym, id string, wait tim
 		}
 	}
 	return decimal.Zero, decimal.Zero, 0
+}
+
+// unwindSpot sells a spot long that must never be left open. Three tries, then
+// it goes on the pending list and the janitor keeps retrying every 5 s: a failed
+// unwind is never swallowed again (it left 145.8 OP unhedged on 2026-11-29).
+func unwindSpot(ctx context.Context, mc *mexc.Client, st *stats, sym string, qty, mid decimal.Decimal) bool {
+	need := qty.Mul(decimal.NewFromFloat(0.98))
+	for i := 1; i <= 3; i++ {
+		f, _, _, _, err := sellSpotMarket(ctx, mc, sym, qty, mid)
+		if err == nil && f.GreaterThanOrEqual(need) {
+			return true
+		}
+		st.error(sym, fmt.Sprintf("unwind spot lần %d: %v", i, err))
+		sleep(ctx, 300*time.Millisecond)
+	}
+	st.addPendingUnwind(pendingUnwind{Sym: sym, Qty: qty, Mid: mid})
+	st.raiseAlert("warn", "không bán được spot "+sym+" — đã xếp hàng thử lại mỗi 5s")
+	return false
 }
 
 // sellSpotMarket flattens a spot long immediately (taker).

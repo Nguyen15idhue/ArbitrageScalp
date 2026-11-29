@@ -56,6 +56,47 @@ Chi phí kỳ vọng (spread spot 20 bp, perp 2 bp):
 Mỗi bước: code → `gofmt`/`go vet`/`go test` → deploy → đo → cập nhật tài liệu →
 commit/push → bước sau. **Không đạt điều kiện = dừng, báo cáo.**
 
+### Bước 0 (khẩn) — sự cố OP 145,8 bị bỏ rơi và guard dừng cả hệ thống
+
+**Chuỗi sự kiện 04:51–05:20:**
+
+1. OPUSDT: chân spot `LIMIT_MAKER BUY` khớp 145,8 OP, chân perp không khớp.
+2. Nhánh unwind gọi `sellSpotMarket(...)` và **bỏ qua toàn bộ lỗi**
+   (`_, _, _, _, _ =`). Lệnh bán thất bại → 145,8 OP nằm lại, attempt vẫn ghi
+   `unwind` như không có chuyện gì.
+3. Guard phát hiện số dư mới, 2 lần liên tiếp → `close_all` → viết `STOP`,
+   giết `perpscan`, **thoát** → dashboard tắt.
+4. `close_all` **chưa bao giờ bán spot**: bản vá thêm vòng lặp bán spot trước đó
+   không hề được áp dụng (đoạn mã không có trong file — kiểm tra lại mới thấy).
+   Đây là lỗi thứ hai, độc lập với lỗi 1.
+
+Đã xử lý hiện trường: bán 145,8 OP (USDT 80,06 → 90,07), xoá `STOP`, bật lại
+guard; dashboard trở lại.
+
+**Sửa gốc:**
+
+| # | Sửa | File |
+|---|---|---|
+| 1 | `unwindSpot()`: 3 lần thử, mỗi lần 300 ms, có log; thất bại → đưa vào `pendingUnwind` và **janitor thử lại mỗi 5 s** cho tới khi phẳng | `cmd/perp_scan/hedge.go`, `main.go` |
+| 2 | `close_all` bán **mọi** asset khác USDT thuộc danh sách đang giao dịch, **không** phụ thuộc giá/dashboard | `scripts/guard_phase05.py` |
+| 3 | Guard không dừng hệ thống cho lỗi phục hồi được: orphan spot → bán + cảnh báo; entry taker/phí bất thường → cảnh báo; giữ quá lâu / vị thế mồ côi → đóng **riêng coin đó** | guard |
+| 4 | Lỗi chiến lược (taker share, markout) → `halt`: **ngừng vào lệnh mới**, process và web vẫn sống | guard + runner |
+| 5 | Banner cảnh báo trên web đọc từ `data/ALERT.json` (guard ghi, runner đọc mỗi 2 s, hết hạn 30 phút, xoá bằng `msg` rỗng) | `main.go`, `page.go` |
+
+**Kiểm chứng đã chạy:**
+
+```
+warn  -> alert={'level':'warn','msg':'TEST banner canh bao'} halted=False
+halt  -> alert={'level':'halt','msg':'TEST halt'}             halted=True, attempts=0
+clear -> alert={}                                              halted=False
+```
+
+Trang web có `<div class="alert" id="alert">` (đã kiểm tra HTML trả về).
+
+**Điều kiện đạt:** build/vet/test sạch; banner warn/halt/xoá hoạt động; không có
+đường nào trong guard gọi `close_all` cho lỗi phục hồi được (chỉ còn feed chết
+sau nhiều lần restart).
+
 ### Bước 1 — Log chẩn đoán (không đổi hành vi)
 
 Thêm vào `attempts`: `mode`, `px_touch`, `px_used`, `spot_px_touch`,

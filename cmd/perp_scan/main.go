@@ -97,6 +97,34 @@ type stats struct {
 	runID string
 	lifetime
 	mexcRest restHealth
+
+	// alert is the banner shown on the dashboard. The guard writes it to
+	// data/ALERT.json; the runner raises its own when an unwind fails. Halt
+	// stops NEW entries without killing the process, so the dashboard stays up
+	// and the situation can be inspected.
+	alert  alertState
+	halted bool
+
+	// pending tracks spot longs that could not be sold on the first try.
+	pending []pendingUnwind
+}
+
+// alertState is the machine-readable banner shared with the guard.
+type alertState struct {
+	Level string `json:"level"`
+	Msg   string `json:"msg"`
+	TSMS  int64  `json:"ts_ms"`
+	Halt  bool   `json:"halt"`
+}
+
+// pendingUnwind is a spot long that must still be sold.
+type pendingUnwind struct {
+	Sym    string
+	Qty    decimal.Decimal
+	Mid    decimal.Decimal
+	Since  int64
+	Tries  int
+	Warned bool
 }
 
 // lifetime holds totals across runs, seeded from SQLite at startup.
@@ -164,6 +192,62 @@ type gateCfg struct {
 type symState struct {
 	mu sync.Mutex
 	v  symStat
+}
+
+// raiseAlert sets the dashboard banner. Level "halt" also stops new entries.
+func (s *stats) raiseAlert(level, msg string) {
+	s.mu.Lock()
+	s.alert = alertState{Level: level, Msg: msg, TSMS: time.Now().UnixMilli(), Halt: level == "halt"}
+	s.halted = level == "halt"
+	s.mu.Unlock()
+}
+
+// clearAlert removes the banner and lifts a halt.
+func (s *stats) clearAlert() {
+	s.mu.Lock()
+	s.alert = alertState{}
+	s.halted = false
+	s.mu.Unlock()
+}
+
+func (s *stats) isHalted() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.halted
+}
+
+func (s *stats) addPendingUnwind(p pendingUnwind) {
+	s.mu.Lock()
+	for i := range s.pending {
+		if s.pending[i].Sym == p.Sym {
+			s.pending[i].Qty = p.Qty
+			s.mu.Unlock()
+			return
+		}
+	}
+	p.Since = time.Now().UnixMilli()
+	s.pending = append(s.pending, p)
+	s.mu.Unlock()
+}
+
+func (s *stats) pendingUnwinds() []pendingUnwind {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]pendingUnwind, len(s.pending))
+	copy(out, s.pending)
+	return out
+}
+
+func (s *stats) clearPendingUnwind(sym string) {
+	s.mu.Lock()
+	out := s.pending[:0]
+	for _, p := range s.pending {
+		if p.Sym != sym {
+			out = append(out, p)
+		}
+	}
+	s.pending = out
+	s.mu.Unlock()
 }
 
 func newStats(symbols []string, hub *live.Hub, gate gateCfg) *stats {
@@ -321,6 +405,8 @@ func (s *stats) snapshot() map[string]any {
 	fl := append([]fillRow(nil), s.fills...)
 	life := s.lifetime
 	rest := s.mexcRest
+	alert := s.alert
+	halted := s.halted
 	s.mu.RUnlock()
 
 	var sum10, sum60, sumNet float64
@@ -354,6 +440,8 @@ func (s *stats) snapshot() map[string]any {
 				"min_disloc_to_spread": s.gate.MinDislocToSpread,
 			},
 		},
+		"alert":     alert,
+		"halted":    halted,
 		"feed":      s.hub.Health(time.Now().UnixMilli()),
 		"mexc_rest": rest,
 		"positions": openPositions(syms),
@@ -697,6 +785,8 @@ func main() {
 	}
 	sem := make(chan struct{}, *maxActive)
 	go healthLoop(ctx, mcRest, st, *healthEvery)
+	go alertLoop(ctx, filepath.Join(cfg.DataDir, "ALERT.json"), st)
+	go unwindLoop(ctx, mcRest, st)
 
 	go serveDashboard(ctx, *listen, st)
 
@@ -932,6 +1022,9 @@ func worker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, hub 
 		if g.MaxZoneMinutes > 0 && zoneStart > 0 &&
 			float64(now.UnixMilli()-zoneStart) > g.MaxZoneMinutes*60000 {
 			st.error(sym, "disloc kéo dài — nghi regime break, tạm dừng coin này")
+			continue
+		}
+		if st.isHalted() {
 			continue
 		}
 		st.inZone(sym)
@@ -1367,6 +1460,80 @@ func healthLoop(ctx context.Context, mc *mexc.Client, st *stats, every time.Dura
 			return
 		case <-t.C:
 			check()
+		}
+	}
+}
+
+// alertLoop surfaces the guard's banner file on the dashboard. The guard never
+// kills the process for a recoverable problem; it writes here and the runner
+// shows it, so the web keeps working while a human looks.
+func alertLoop(ctx context.Context, path string, st *stats) {
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var a alertState
+		if json.Unmarshal(b, &a) != nil || a.TSMS == 0 {
+			continue
+		}
+		if time.Now().UnixMilli()-a.TSMS > 30*60*1000 {
+			continue
+		}
+		st.mu.RLock()
+		cur := st.alert
+		st.mu.RUnlock()
+		if a.Msg == "" {
+			st.clearAlert()
+			continue
+		}
+		if cur.TSMS == a.TSMS && cur.Msg == a.Msg {
+			continue
+		}
+		st.raiseAlert(a.Level, a.Msg)
+	}
+}
+
+// unwindLoop retries every spot long that could not be sold at entry time. A
+// failed unwind used to be swallowed, which left 145.8 OP unhedged and then
+// tripped the guard into stopping the whole system.
+func unwindLoop(ctx context.Context, mc *mexc.Client, st *stats) {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		for _, p := range st.pendingUnwinds() {
+			f, _, _, _, err := sellSpotMarket(ctx, mc, p.Sym, p.Qty, p.Mid)
+			if err == nil && f.GreaterThanOrEqual(p.Qty.Mul(decimal.NewFromFloat(0.98))) {
+				st.clearPendingUnwind(p.Sym)
+				st.raiseAlert("info", "đã bán xong spot "+p.Sym)
+				continue
+			}
+			sleep(ctx, 200*time.Millisecond)
+			st.mu.Lock()
+			for i := range st.pending {
+				if st.pending[i].Sym != p.Sym {
+					continue
+				}
+				st.pending[i].Tries++
+				if !st.pending[i].Warned && time.Now().UnixMilli()-st.pending[i].Since > 60_000 {
+					st.pending[i].Warned = true
+					st.alert = alertState{Level: "warn", TSMS: time.Now().UnixMilli(),
+						Msg: "chưa bán được spot " + p.Sym + " — vẫn thử lại mỗi 5s"}
+				}
+			}
+			st.mu.Unlock()
 		}
 	}
 }

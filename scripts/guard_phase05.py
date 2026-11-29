@@ -48,6 +48,7 @@ PARAMS = ROOT / "data" / "signal_params.json"
 STOP_FILE = ROOT / "STOP"
 LOG = ROOT / "logs" / "guard.log"
 API = "http://127.0.0.1:8080/api/summary"
+ALERT_FILE = ROOT / "data" / "ALERT.json"
 
 # Entry gate must match what the runner was started with.
 GATE = {
@@ -182,6 +183,61 @@ def mexc_sell_market(symbol: str, qty: float) -> None:
     log(f"spot sell {symbol} qty={q} -> http={s} {str(d)[:160]}")
 
 
+def alert_write(level: str, msg: str, halt: bool = False) -> None:
+    """Ghi banner cho dashboard. Guard khong kill process cho loi phuc hoi duoc."""
+    data = {"level": level, "msg": msg, "ts_ms": int(time.time() * 1000), "halt": halt}
+    try:
+        tmp = ALERT_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(ALERT_FILE)
+    except Exception as exc:  # noqa: BLE001
+        log(f"khong ghi duoc alert: {exc}")
+    log(f"ALERT[{level}] {msg}")
+
+
+def sell_orphans(holdings: dict, syms: list[str]) -> list[str]:
+    """Ban moi tai san spot khong phai USDT ma minh dang giao dich.
+
+    Khong dua vao gia tu dashboard: dung luc can don nhat thi dashboard co the
+    dang tat, va do chinh la ly do 145.8 OP bi bo qua ngay 2026-11-29.
+    """
+    done = []
+    for asset, (qty, _usd) in holdings.items():
+        if asset == "USDT" or qty <= 0:
+            continue
+        sym = asset + "USDT"
+        if syms and sym not in syms:
+            continue
+        mexc_sell_market(sym, qty)
+        done.append(asset)
+    return done
+
+
+def flatten_symbol(sym: str) -> None:
+    """Dong dung mot coin: perp + spot. Khong dung ca he thong."""
+    base = sym[:-4] if sym.endswith("USDT") else sym
+    s, pos = binance("GET", "/fapi/v2/positionRisk", {"symbol": sym}, signed=True)
+    if s == 200 and isinstance(pos, list):
+        for p in pos:
+            try:
+                amt = float(p.get("positionAmt", "0"))
+            except Exception:  # noqa: BLE001
+                continue
+            if abs(amt) <= 0:
+                continue
+            side = "SELL" if amt > 0 else "BUY"
+            qty = f"{abs(amt):.8f}".rstrip("0").rstrip(".")
+            s2, r2 = binance("POST", "/fapi/v1/order", {
+                "symbol": sym, "side": side, "type": "MARKET",
+                "quantity": qty, "reduceOnly": "true",
+                "newClientOrderId": f"guard-flat-{int(time.time()*1000)}",
+            }, signed=True)
+            log(f"flatten {sym} perp amt={amt} -> {s2} {str(r2)[:120]}")
+    q = mexc_balances().get(base, 0.0)
+    if q > 0:
+        mexc_sell_market(sym, q)
+
+
 def dashboard():
     try:
         with urllib.request.urlopen(API, timeout=5) as r:
@@ -259,9 +315,10 @@ def restart() -> None:
 
 
 def close_all(reason: str) -> None:
+    """Dung khan cap: chi dung khi khong the phuc hoi (feed chet, khong dong duoc vi the)."""
     log(f"STOP/FLATTEN: {reason}")
-    # ??c s? d? spot TR??C khi d?ng runner: gi? l?y t? dashboard, m? dashboard
-    # s? t?t ngay d??i ??y.
+    # Doc so du spot TRUOC khi dung runner: gia lay tu dashboard, ma dashboard
+    # se tat ngay duoi day.
     holdings = spot_holdings()
     STOP_FILE.write_text(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {reason}\n",
                          encoding="utf-8")
@@ -294,12 +351,17 @@ def close_all(reason: str) -> None:
                 "newClientOrderId": f"guard-{int(time.time()*1000)}",
             }, signed=True)
             log(f"close {p['symbol']} amt={amt} -> {s2} {r2}")
+
+    # Spot: ban moi asset dang giao dich, khong phu thuoc gia hay dashboard.
+    sold = sell_orphans(holdings, symbols_from_params())
+    log(f"spot da ban: {', '.join(sold) or 'khong co'}")
+
     time.sleep(2)
     s, pos = binance("GET", "/fapi/v2/positionRisk", signed=True)
     left = []
     if s == 200 and isinstance(pos, list):
         left = [p for p in pos if abs(float(p.get("positionAmt", "0"))) > 0]
-    log(f"positions còn lại: {len(left)}; guard dừng.")
+    log(f"positions con lai: {len(left)}; guard dung.")
     sys.exit(0)
 
 
@@ -376,11 +438,13 @@ def main() -> None:
             if s.get("last_error"):
                 msg = str(s["last_error"])
                 if any(x in msg.lower() for x in ("taker", "close", "-2015", "kill")):
-                    close_all(f"{sym}: {msg}")
+                    alert_write("warn", f"{sym}: {msg}")
             if s.get("active"):
                 active_since.setdefault(sym, time.time())
                 if time.time() - active_since[sym] > ACTIVE_LIMIT_S:
-                    close_all(f"{sym} active >{ACTIVE_LIMIT_S}s")
+                    flatten_symbol(sym)
+                    active_since.pop(sym, None)
+                    alert_write("warn", f"{sym} giu >{ACTIVE_LIMIT_S}s - da dong rieng coin nay")
             else:
                 active_since.pop(sym, None)
 
@@ -391,14 +455,14 @@ def main() -> None:
             seen_fills.add(key)
             fill_rows.append(f)
             if not f.get("maker", True):
-                close_all(f"maker=false {f.get('symbol')}")
+                alert_write("warn", f"entry taker o {f.get('symbol')} - runner da tu dong")
             try:
                 fee = float(f.get("fee", "0"))
                 notional = float(f.get("p_fill", "0")) * float(f.get("qty", "0"))
                 # Expected round trip is maker entry 2 bp + taker exit 5 bp = 7 bp.
                 # Anything above 12 bp means we paid taker on entry (10 bp) or worse.
                 if notional > 0 and fee / notional * 10000 > FEE_LIMIT_BP:
-                    close_all(f"phí bất thường {f.get('symbol')} {fee}")
+                    alert_write("warn", f"phi bat thuong {f.get('symbol')} {fee}")
             except Exception:  # noqa: BLE001
                 pass
             log(f"fill {f.get('symbol')} z={f.get('z')} disloc={f.get('disloc_bp')} "
@@ -408,8 +472,9 @@ def main() -> None:
         wf = ov.get("waterfall") or {}
         if int(wf.get("n") or 0) >= MIN_PAIRS_FOR_SHARE:
             if float(wf.get("taker_leg_share") or 0) > TAKER_LEG_LIMIT:
-                close_all(f"taker leg {wf.get('taker_leg_share'):.0f}% > {TAKER_LEG_LIMIT:.0f}% "
-                          f"trên {wf.get('n')} cặp — chân maker không khớp")
+                alert_write("halt",
+                            f"taker leg {wf.get('taker_leg_share'):.0f}% > {TAKER_LEG_LIMIT:.0f}% "
+                            f"tren {wf.get('n')} cap - dung vao lenh moi", halt=True)
             if float(wf.get("spot_maker_share") or 100) < SPOT_MAKER_MIN:
                 log(f"CẢNH BÁO: spot maker chỉ {wf.get('spot_maker_share'):.0f}% "
                     f"< {SPOT_MAKER_MIN:.0f}% trên {wf.get('n')} cặp")
@@ -423,14 +488,19 @@ def main() -> None:
                 desc = ", ".join(f"{a}:{q:.6f}(${u:.1f})" for a, (q, u) in new_spot.items())
                 log(f"spot mồ côi? {desc} (lần {spot_orphan_hits})")
                 if spot_orphan_hits >= 2:
-                    close_all(f"spot mồ côi: {desc}")
+                    sold = sell_orphans(spot_holdings(), syms)
+                    alert_write("warn",
+                                f"spot mo coi {desc} - da ban: {', '.join(sold) or 'khong ban duoc'}")
+                    spot_orphan_hits = 0
             else:
                 spot_orphan_hits = 0
 
         if len(fill_rows) >= FILL_MARKOUT_MIN_N:
             mo60 = sum(float(x.get("markout60", 0)) for x in fill_rows) / len(fill_rows)
             if mo60 < FILL_MARKOUT_LIMIT:
-                close_all(f"markout60 trung bình {mo60:.1f}bp < {FILL_MARKOUT_LIMIT}")
+                alert_write("halt",
+                            f"markout60 trung binh {mo60:.1f}bp < {FILL_MARKOUT_LIMIT} - "
+                            f"dung vao lenh moi", halt=True)
 
         s, orders = binance("GET", "/fapi/v1/openOrders", signed=True)
         n = len(orders) if s == 200 and isinstance(orders, list) else 0
@@ -453,7 +523,9 @@ def main() -> None:
                 except Exception:  # noqa: BLE001
                     continue
                 if amt > 0 and p.get("symbol") not in active_since:
-                    close_all(f"vị thế mồ côi {p.get('symbol')} amt={amt}")
+                    flatten_symbol(p["symbol"])
+                    alert_write("warn",
+                                f"vi the mo coi {p.get('symbol')} amt={amt} - da dong rieng coin nay")
 
         if time.time() - last_log >= 120:
             log(f"ok z_in_zone={ov.get('z_in_zone')} attempts={ov.get('attempts')} "
