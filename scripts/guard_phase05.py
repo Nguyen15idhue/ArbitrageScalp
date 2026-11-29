@@ -306,11 +306,11 @@ def restart() -> None:
            "--max-spot-spread-bp", "40", "--max-perp-spread-bp", "15",
            "--min-disloc-to-spread", "1.0", "--min-trades-per-min", "60",
            "--min-net-taker", "25", "--min-net-default", "8", "--max-exit-slip-bp", "15",
-           "--min-top-mult", "1.5", "--max-entry-slip-bp", "5",
+           "--min-top-mult", "1.5", "--max-entry-slip-bp", "3",
            "--entry-wait", "5s", "--requote-wait", "3s", "--leg-timeout", "8s",
            "--eval-interval-ms", "200",
            "--target-bp", "18", "--stop-bp", "15", "--stop-sigma", "1.2", "--max-hold", "4h",
-           "--hedge", "--min-residual-bp", "10", "--target-net-bp", "25",
+           "--hedge", "--min-residual-bp", "5", "--target-net-bp", "25",
            "--basis-stop-bp", "15", "--spot-exit-wait", "30s",
            "--max-zone-minutes", "90",
            "--params", "data/signal_params.json", "--listen", ":8080"]

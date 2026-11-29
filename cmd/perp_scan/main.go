@@ -425,6 +425,7 @@ func (s *stats) snapshot() map[string]any {
 	// dashboard must never show a RAM flag that the venues do not confirm.
 	alert := map[string]any{}
 	exch := map[string]any{"positions": []any{}, "ts_ms": int64(0)}
+	navOut := map[string]any{}
 	spotHold := map[string]string{}
 	if s.db != nil {
 		if a, ok, err := s.db.LatestAlert(30 * time.Minute); err == nil && ok {
@@ -440,6 +441,14 @@ func (s *stats) snapshot() map[string]any {
 			exch = map[string]any{"positions": list, "ts_ms": ts}
 			for _, b := range bs {
 				spotHold[b.Asset] = b.Free
+			}
+		}
+		if first, last, ok, err := s.db.NAVEnds(); err == nil && ok {
+			f, _ := decimal.NewFromString(first.Total)
+			l, _ := decimal.NewFromString(last.Total)
+			navOut = map[string]any{
+				"start_usdt": f.String(), "now_usdt": l.String(),
+				"delta_usdt": l.Sub(f).String(), "since_ms": first.TSMS, "ts_ms": last.TSMS,
 			}
 		}
 	}
@@ -478,6 +487,7 @@ func (s *stats) snapshot() map[string]any {
 		"alert":           alert,
 		"halted":          halted,
 		"exchange":        exch,
+		"nav":             navOut,
 		"spot_hold":       spotHold,
 		"feed":            s.hub.Health(time.Now().UnixMilli()),
 		"mexc_rest":       rest,
@@ -1626,6 +1636,43 @@ func positionsLoop(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 					}
 				}
 			}
+		}
+
+		// NAV: every balance change on either venue lands here, whatever the
+		// order state, so the honest PnL is visible without trusting the books.
+		if st.db != nil {
+			mexcUSDT := decimal.Zero
+			mexcCoin := decimal.Zero
+			if acc, err := mc.Account(ctx); err == nil {
+				for _, b := range acc.Balances {
+					free, _ := decimal.NewFromString(b.Free)
+					if !free.IsPositive() {
+						continue
+					}
+					if b.Asset == "USDT" {
+						mexcUSDT = mexcUSDT.Add(free)
+						continue
+					}
+					if q, ok := st.hub.Spot(b.Asset + "USDT"); ok {
+						mexcCoin = mexcCoin.Add(free.Mul(q.Mid()))
+					}
+				}
+			}
+			bnWallet := decimal.Zero
+			bnUpnl := decimal.Zero
+			if acc, err := btc.Account(ctx); err == nil {
+				bnWallet, _ = acc.USDT()
+			}
+			for _, p := range positions {
+				if v, e := decimal.NewFromString(p.UPnL); e == nil {
+					bnUpnl = bnUpnl.Add(v)
+				}
+			}
+			total := mexcUSDT.Add(mexcCoin).Add(bnWallet).Add(bnUpnl)
+			_ = st.db.SaveNAV(store.NAV{
+				TSMS: nowMS, MEXCUSDT: mexcUSDT.String(), MEXCCoin: mexcCoin.String(),
+				BNWallet: bnWallet.String(), BNUpnl: bnUpnl.String(), Total: total.String(),
+			})
 		}
 
 		if st.db != nil {

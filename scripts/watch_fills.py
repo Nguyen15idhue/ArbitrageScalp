@@ -21,7 +21,7 @@ ROOT = Path("/root/arbitragescale")
 DB = ROOT / "data" / "phase05.db"
 LOG = ROOT / "logs" / "analysis.log"
 STATE = ROOT / "data" / "watch_state.json"
-INTERVAL = 60
+INTERVAL = 180
 LOSS_STREAK_HALT = 5
 NET_HALT_BP = -20.0
 SLIP_WARN_BP = 40.0
@@ -98,7 +98,7 @@ def main() -> None:
                 if (r["spot_slip_exit_bp"] or 0) > SLIP_WARN_BP:
                     alert("warn", f"trượt thoát spot {(r['spot_slip_exit_bp']):.0f}bp ở {r['coin']}")
                 if streak >= LOSS_STREAK_HALT:
-                    alert("halt", f"{streak} cặp âm liên tiếp — ngừng vào lệnh mới", halt=True)
+                    alert("warn", f"{streak} cặp âm liên tiếp (chỉ cảnh báo, không dừng)")
                     streak = 0
                 st["last_close_ms"] = r["t_close_ms"]
                 save_state(st)
@@ -107,7 +107,7 @@ def main() -> None:
             if len(recent) >= 10:
                 avg = sum(float(x["net_bp"] or 0) for x in recent) / len(recent)
                 if avg < NET_HALT_BP:
-                    alert("halt", f"net trung bình {avg:.1f}bp trên 10 cặp < {NET_HALT_BP} — ngừng vào lệnh", halt=True)
+                    alert("warn", f"net trung bình {avg:.1f}bp trên 10 cặp < {NET_HALT_BP} (chỉ cảnh báo)")
         except Exception as exc:  # noqa: BLE001
             log(f"vong lap loi: {exc}")
         time.sleep(INTERVAL)

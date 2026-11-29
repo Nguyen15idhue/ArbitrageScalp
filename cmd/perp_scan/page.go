@@ -151,6 +151,8 @@ async function tick(){
    card('Fill rate',fmt(o.fill_rate,1)+'%'),
    card('Active',o.active+'/'+g.max_active,o.active>0?'w':''),
    card('Net TB',fmt(o.avg_net_bp)+' bp',o.avg_net_bp>=0?'ok':'bad'),
+   card('NAV 2 sàn',fmt((d.nav||{}).now_usdt,2)+' $','b'),
+   card('Δ từ đầu',fmt((d.nav||{}).delta_usdt,3)+' $',parseFloat((d.nav||{}).delta_usdt)>=0?'ok':'bad'),
    card('Spot maker',fmt(w.spot_maker_share,0)+'%',w.spot_maker_share>=60?'ok':'w'),
    card('Taker/ch?n',fmt(w.taker_leg_share,2),w.taker_leg_share<=1.2?'ok':'bad'),
    card('Leg gap',fmt(w.leg_gap_ms,0)+' ms',w.leg_gap_ms<=500?'ok':'w')

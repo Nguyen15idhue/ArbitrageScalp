@@ -74,7 +74,7 @@ const (
 	perpMakerFee = 2.0
 	perpTakerFee = 5.0
 	// exitResidualBP is the dislocation we still hold when the exit rule fires.
-	exitResidualBP = 10.0
+	exitResidualBP = 5.0
 	// slipBufferBP covers one-tick improvements, rounding and depth walk.
 	slipBufferBP = 1.5
 )
@@ -214,11 +214,11 @@ func buySpot(ctx context.Context, mc *mexc.Client, sym string, qty decimal.Decim
 func sellSpotExit(ctx context.Context, mc *mexc.Client, sym string, qty, lot, ask, mid decimal.Decimal, wait time.Duration) (filled, px, fee decimal.Decimal, orderIDs []string, err error) {
 	remaining := floorStep(qty, lot)
 	if free := spotFree(ctx, mc, strings.TrimSuffix(sym, "USDT")); free.IsPositive() {
-		// Keep a hair of the balance: the buy commission is taken in the base
-		// asset, so selling the exact free amount still trips 30005.
-		safe := floorStep(free.Mul(decimal.NewFromFloat(0.999)), lot)
-		if safe.LessThan(remaining) {
-			remaining = safe
+		// Sell everything we hold, floored to the lot. Keeping a fixed 0.1 %
+		// left a whole lot behind on coarse-lot coins (1 coin can be dollars),
+		// which then sat on the exchange as unsellable dust.
+		if sellable := floorStep(free, lot); sellable.LessThan(remaining) {
+			remaining = sellable
 		}
 	}
 	if remaining.IsZero() {
@@ -235,6 +235,11 @@ func sellSpotExit(ctx context.Context, mc *mexc.Client, sym string, qty, lot, as
 		})
 	}
 	o, lerr := placeMakerSell(price, "a")
+	if lerr != nil && strings.Contains(errText(lerr), "30005") && remaining.GreaterThan(lot) {
+		// The buy commission is taken in the base asset: one lot less is safe.
+		remaining = floorStep(remaining.Sub(lot), lot)
+		o, lerr = placeMakerSell(price, "c")
+	}
 	if lerr != nil {
 		// A rejected post-only sell used to fall straight through to a market
 		// sell without a word (AKE paid 36 bp of slippage that way). Retry one
