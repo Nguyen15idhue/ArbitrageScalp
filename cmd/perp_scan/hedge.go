@@ -141,6 +141,23 @@ type pairEntry struct {
 	mode             string
 }
 
+// spotFree returns the free balance of one MEXC asset. MEXC charges the
+// commission of a BUY in the base asset, so the sellable amount is slightly
+// below what we bought; selling the raw quantity fails with 30005 Oversold.
+func spotFree(ctx context.Context, mc *mexc.Client, asset string) decimal.Decimal {
+	acc, err := mc.Account(ctx)
+	if err != nil || acc == nil {
+		return decimal.Zero
+	}
+	for _, b := range acc.Balances {
+		if b.Asset == asset {
+			v, _ := decimal.NewFromString(b.Free)
+			return v
+		}
+	}
+	return decimal.Zero
+}
+
 // settleSpotOrder waits for a just-placed MEXC order to report its fill.
 // MEXC regularly answers a MARKET order with executedQty=0 and fills it a moment
 // later; treating that as a failure is what closed the perp while the spot leg
@@ -196,6 +213,9 @@ func buySpot(ctx context.Context, mc *mexc.Client, sym string, qty decimal.Decim
 // piece is sold, so the spot leg always ends flat.
 func sellSpotExit(ctx context.Context, mc *mexc.Client, sym string, qty, lot, ask, mid decimal.Decimal, wait time.Duration) (filled, px, fee decimal.Decimal, orderIDs []string, err error) {
 	remaining := floorStep(qty, lot)
+	if free := spotFree(ctx, mc, strings.TrimSuffix(sym, "USDT")); free.IsPositive() && free.LessThan(remaining) {
+		remaining = floorStep(free, lot)
+	}
 	if remaining.IsZero() {
 		return decimal.Zero, decimal.Zero, decimal.Zero, nil, nil
 	}
@@ -1065,6 +1085,17 @@ func enterPerpMakerSpotTaker(ctx context.Context, btc *binance.TradeClient, mc *
 		pf = perpPx
 	}
 	perpFill := fill.Executed()
+	// A GTX order can fill partially. Hedging the intended size would leave an
+	// unhedged long spot (AUSDT: 137 filled, 167 bought). Cancel the rest and
+	// hedge exactly what filled.
+	if perpFill.LessThan(perpQty) {
+		_, _ = btc.CancelOrder(ctx, sym, o.OrderID)
+		spotQty = floorStep(perpFill, sm.lot)
+		if spotQty.IsZero() {
+			_, _ = closeMarket(ctx, btc, sym, perpFill, si.QuantityPrecision)
+			return nil, false
+		}
+	}
 	notional := pf.Mul(perpFill)
 	maker, fee := settleFees(ctx, btc, sym, o.OrderID, perpMakerFee, notional)
 	if !maker {
@@ -1296,6 +1327,9 @@ func (s *stats) recordAborted(sym string, z, disloc float64, leg string,
 func sellSpotMarket(ctx context.Context, mc *mexc.Client, sym string, qty, mid decimal.Decimal) (filled, px, fee decimal.Decimal, orderID string, err error) {
 	if !qty.IsPositive() {
 		return decimal.Zero, decimal.Zero, decimal.Zero, "", nil
+	}
+	if free := spotFree(ctx, mc, strings.TrimSuffix(sym, "USDT")); free.IsPositive() && free.LessThan(qty) {
+		qty = free
 	}
 	o, err := mc.PlaceOrder(ctx, mexc.OrderRequest{
 		Symbol: sym, Side: "SELL", Type: "MARKET", Quantity: qty.String(),

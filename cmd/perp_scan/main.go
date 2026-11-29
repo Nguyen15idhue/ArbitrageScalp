@@ -1574,6 +1574,7 @@ func (s *stats) reconcile(ctx context.Context, btc *binance.TradeClient) {
 func positionsLoop(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, st *stats) {
 	lastSpot := int64(0)
 	missing := map[string]int{}
+	dbMissing := map[string]int{}
 	var balances []store.SpotBalance
 	for {
 		select {
@@ -1618,6 +1619,24 @@ func positionsLoop(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 			_ = st.db.SaveVenueSnapshot(nowMS, positions, balances)
 		}
 
+		// Reconcile: any DB row the venue does not hold for 3 polls is closed.
+		// This catches both ghosts left by close_failed and positions the guard
+		// flattened while the runner was down.
+		if held != nil && st.db != nil {
+			if rows, err := st.db.OpenPositions(); err == nil {
+				for _, p := range rows {
+					if held[p.Coin] || nowMS-p.TOpenMS < 60_000 {
+						continue
+					}
+					dbMissing[p.ProbeID]++
+					if dbMissing[p.ProbeID] >= 3 {
+						_ = st.db.CloseMissing(p.ProbeID, "reconciled_flat")
+						delete(dbMissing, p.ProbeID)
+						st.activeOff(p.Coin)
+					}
+				}
+			}
+		}
 		// Reconcile: a coin the runner thinks it holds but the venue has not
 		// seen for 3 polls was closed elsewhere. Only after a minute of life, so
 		// a fresh entry is never cut.
