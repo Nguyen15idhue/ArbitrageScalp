@@ -12,6 +12,7 @@ import (
 	osSignal "os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -45,6 +46,7 @@ type symStat struct {
 	Fills        int     `json:"fills"`
 	Markout10    float64 `json:"markout10"`
 	Markout60    float64 `json:"markout60"`
+	Trades       int     `json:"trades"`
 	TTFms        int64   `json:"ttf_ms"`
 	LastError    string  `json:"last_error"`
 	Active       bool    `json:"active"`
@@ -92,6 +94,7 @@ type stats struct {
 	hub   *live.Hub
 	gate  gateCfg
 	db    *store.Store
+	runID string
 	lifetime
 	mexcRest restHealth
 }
@@ -142,6 +145,12 @@ type gateCfg struct {
 	SpotExitWait      time.Duration
 	MinTradesPerMin   int
 	MinDislocToSpread float64
+	// Dual-maker entry.
+	MinTopMult     float64
+	MaxEntrySlipBP float64
+	EntryWait      time.Duration
+	RequoteWait    time.Duration
+	LegTimeout     time.Duration
 }
 
 func newStats(symbols []string, hub *live.Hub, gate gateCfg) *stats {
@@ -163,6 +172,7 @@ func (s *stats) quote(sym string, z float64, spot, perp live.Quote, dislocBP flo
 		v.PerpSprdBp = perp.SpreadBP()
 		v.BasisBP = signal.BasisBP(spot, perp)
 		v.DislocBP = dislocBP
+		v.Trades = s.hub.TradesPerMin(sym, time.Now().UnixMilli())
 		v.LastError = ""
 	}
 	s.mu.Unlock()
@@ -277,12 +287,12 @@ func (s *stats) snapshot() map[string]any {
 		sum60 += f.Markout60
 		sumNet += f.NetBP
 	}
-	sort.Slice(syms, func(i, j int) bool {
-		if syms[i].Z == syms[j].Z {
-			return syms[i].Symbol < syms[j].Symbol
+	okCount := 0
+	for _, v := range syms {
+		if v.SpotAgeMS >= 0 && v.PerpAgeMS >= 0 {
+			okCount++
 		}
-		return syms[i].Z > syms[j].Z
-	})
+	}
 	fl := append([]fillRow(nil), s.fills...)
 	sort.Slice(fl, func(i, j int) bool { return fl[i].Time > fl[j].Time })
 	fillRate := 0.0
@@ -296,7 +306,8 @@ func (s *stats) snapshot() map[string]any {
 	}
 	return map[string]any{
 		"overview": map[string]any{
-			"symbols": len(s.syms), "z_in_zone": inZone, "attempts": attempts, "fills": fills,
+			"symbols": len(s.syms), "symbols_total": len(s.syms), "symbols_ok": okCount,
+			"z_in_zone": inZone, "attempts": attempts, "fills": fills,
 			"fill_rate": fillRate, "active": active, "avg_markout10": avg10, "avg_markout60": avg60, "avg_net_bp": avgNet,
 			"uptime_s":       int(time.Since(s.start).Seconds()),
 			"lifetime_fills": s.Fills, "lifetime_avg_net_bp": s.AvgNet, "lifetime_net_usdt": s.SumUSDT,
@@ -304,14 +315,159 @@ func (s *stats) snapshot() map[string]any {
 			"gate": map[string]any{
 				"min_z": s.gate.MinZ, "max_z": s.gate.MaxZ, "min_disloc_bp": s.gate.MinDislocBP,
 				"cooldown_s": int(s.gate.Cooldown.Seconds()), "max_active": s.gate.MaxActive,
+				"min_trades_per_min":   s.gate.MinTradesPerMin,
 				"min_disloc_to_spread": s.gate.MinDislocToSpread,
 			},
 		},
 		"feed":      s.hub.Health(time.Now().UnixMilli()),
 		"mexc_rest": s.mexcRest,
 		"positions": openPositions(syms),
-		"symbols":   syms,
 		"fills":     fl,
+	}
+}
+
+func inBand(z float64, g gateCfg) bool { return z >= g.MinZ && z <= g.MaxZ }
+
+func tradeable(r symStat, g gateCfg) bool {
+	return inBand(r.Z, g) && r.DislocBP >= g.MinDislocBP && r.Trades >= g.MinTradesPerMin
+}
+
+// symbolPage returns one page of the coin table. The dashboard polls this
+// instead of the full 450-row array: at that size the summary payload alone was
+// ~200 KB every 2 s, and rendering it froze the page.
+func (s *stats) symbolPage(page, per int, sortKey, dir, filter, q string) map[string]any {
+	if per <= 0 || per > 500 {
+		per = 50
+	}
+	if page < 1 {
+		page = 1
+	}
+	s.mu.RLock()
+	gate := s.gate
+	nowMS := time.Now().UnixMilli()
+	rows := make([]symStat, 0, len(s.syms))
+	for _, v := range s.syms {
+		c := *v
+		if qq, ok := s.hub.Spot(c.Symbol); ok {
+			c.SpotAgeMS = qq.AgeMS(nowMS)
+		} else {
+			c.SpotAgeMS = -1
+		}
+		if qq, ok := s.hub.Perp(c.Symbol); ok {
+			c.PerpAgeMS = qq.AgeMS(nowMS)
+		} else {
+			c.PerpAgeMS = -1
+		}
+		c.Trades = s.hub.TradesPerMin(c.Symbol, nowMS)
+		rows = append(rows, c)
+	}
+	s.mu.RUnlock()
+
+	counts := map[string]int{"all": len(rows)}
+	for _, r := range rows {
+		if inBand(r.Z, gate) {
+			counts["zone"]++
+		}
+		if r.Active {
+			counts["active"]++
+		}
+		if r.LastError != "" {
+			counts["error"]++
+		}
+		if tradeable(r, gate) {
+			counts["tradeable"]++
+		}
+	}
+
+	q = strings.ToUpper(strings.TrimSpace(q))
+	out := rows[:0]
+	for _, r := range rows {
+		if q != "" && !strings.Contains(r.Symbol, q) {
+			continue
+		}
+		switch filter {
+		case "zone":
+			if !inBand(r.Z, gate) {
+				continue
+			}
+		case "active":
+			if !r.Active {
+				continue
+			}
+		case "error":
+			if r.LastError == "" {
+				continue
+			}
+		case "tradeable":
+			if !tradeable(r, gate) {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	rows = out
+
+	key := func(r symStat) float64 {
+		switch sortKey {
+		case "symbol":
+			return 0
+		case "z":
+			return r.Z
+		case "basis":
+			return r.BasisBP
+		case "spotspr":
+			return r.SpotSprdBp
+		case "perpspr":
+			return r.PerpSprdBp
+		case "trades":
+			return float64(r.Trades)
+		case "attempts":
+			return float64(r.Attempts)
+		case "fills":
+			return float64(r.Fills)
+		case "zone":
+			return float64(r.ZoneMS)
+		}
+		return r.DislocBP
+	}
+	asc := dir == "asc"
+	sort.SliceStable(rows, func(i, j int) bool {
+		if sortKey == "symbol" {
+			if asc {
+				return rows[i].Symbol < rows[j].Symbol
+			}
+			return rows[i].Symbol > rows[j].Symbol
+		}
+		a, b := key(rows[i]), key(rows[j])
+		if a == b {
+			return rows[i].Symbol < rows[j].Symbol
+		}
+		if asc {
+			return a < b
+		}
+		return a > b
+	})
+
+	total := len(rows)
+	pages := (total + per - 1) / per
+	if pages < 1 {
+		pages = 1
+	}
+	if page > pages {
+		page = pages
+	}
+	start := (page - 1) * per
+	end := start + per
+	if end > total {
+		end = total
+	}
+	slice := []symStat{}
+	if start < total {
+		slice = rows[start:end]
+	}
+	return map[string]any{
+		"total": total, "page": page, "per": per, "pages": pages,
+		"counts": counts, "rows": slice,
 	}
 }
 
@@ -367,6 +523,11 @@ func main() {
 	basisStop := flag.Float64("basis-stop-bp", 15, "cắt lỗ khi disloc xấu đi quá mức này (bp)")
 	spotExitWait := flag.Duration("spot-exit-wait", 30*time.Second, "chờ khớp limit maker khi bán spot trước khi chuyển market")
 	minTradesPerMin := flag.Int("min-trades-per-min", 60, "số lệnh khớp perp mỗi phút tối thiểu (0 = tắt)")
+	minTopMult := flag.Float64("min-top-mult", 1.5, "top-of-book tối thiểu theo bội số size (0 = tắt)")
+	maxEntrySlip := flag.Float64("max-entry-slip-bp", 5, "trượt giá tối đa khi đi qua 20 mức sổ spot cho đúng size (0 = tắt)")
+	entryWait := flag.Duration("entry-wait", 5*time.Second, "giữ maker 2 chân trước khi re-quote")
+	requoteWait := flag.Duration("requote-wait", 3*time.Second, "giữ maker sau re-quote trước khi taker")
+	legTimeout := flag.Duration("leg-timeout", 8*time.Second, "trần tuyệt đối cho một chân")
 	flag.Parse()
 
 	cfg, err := config.Load(".env")
@@ -432,6 +593,12 @@ func main() {
 	hub := live.NewHub()
 
 	mcRest := mexc.NewClient(cfg.MEXCBaseURL, cfg.MEXCAPIKey, cfg.MEXCSecret, cfg.MEXCRecvWindow)
+	// One bulk request for every spot filter. Per-symbol exchangeInfo calls at
+	// 450 coins are a startup burst that MEXC's edge reads as scraping.
+	spotMetas, err := loadSpotMetas(ctx, mcRest)
+	if err != nil {
+		fail("mexc exchangeInfo: " + err.Error())
+	}
 	// One MEXC spot connection and one Binance perp connection serve all coins.
 	// No REST price polling: that is what got the VPS IP blocked by MEXC's edge.
 	go func() {
@@ -477,8 +644,14 @@ func main() {
 		BasisStopBP:       *basisStop,
 		SpotExitWait:      *spotExitWait,
 		MinTradesPerMin:   *minTradesPerMin,
+		MinTopMult:        *minTopMult,
+		MaxEntrySlipBP:    *maxEntrySlip,
+		EntryWait:         *entryWait,
+		RequoteWait:       *requoteWait,
+		LegTimeout:        *legTimeout,
 	}
 	st := newStats(symbols, hub, gate)
+	st.runID = run.ID
 	if db != nil {
 		st.db = db
 		st.seedFromStore(200)
@@ -500,7 +673,7 @@ func main() {
 	for _, sym := range symbols {
 		p := pf.Symbols[sym]
 		ticks := hub.Subscribe(sym)
-		go worker(ctx, btc, mcRest, hub, run, st, sem, info[sym], signal.NewLive(p, hub, *maxSpotAge, *maxPerpAge), sym, gate, ticks)
+		go worker(ctx, btc, mcRest, hub, run, st, sem, info[sym], signal.NewLive(p, hub, *maxSpotAge, *maxPerpAge), sym, gate, ticks, spotMetas)
 	}
 	<-ctx.Done()
 	fmt.Println("Kết thúc.")
@@ -535,6 +708,18 @@ func serveDashboard(ctx context.Context, listen string, st *stats) {
 	mux.HandleFunc("/api/summary", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(st.snapshot())
+	})
+	mux.HandleFunc("/api/symbols", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		atoi := func(key string, def int) int {
+			if v, err := strconv.Atoi(q.Get(key)); err == nil {
+				return v
+			}
+			return def
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(st.symbolPage(
+			atoi("page", 1), atoi("per", 50), q.Get("sort"), q.Get("dir"), q.Get("filter"), q.Get("q")))
 	})
 	srv := &http.Server{Addr: listen, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	fmt.Println("Dashboard:", "http://localhost"+listen)
@@ -598,7 +783,7 @@ func waitFeed(ctx context.Context, symbols []string, hub *live.Hub, timeout time
 }
 
 func worker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, hub *live.Hub, run *journal.Run, st *stats, sem chan struct{},
-	si *binance.SymbolInfo, sig *signal.Live, sym string, g gateCfg, ticks <-chan struct{}) {
+	si *binance.SymbolInfo, sig *signal.Live, sym string, g gateCfg, ticks <-chan struct{}, spotMetas map[string]spotMeta) {
 
 	if si == nil {
 		st.error(sym, "không có exchangeInfo")
@@ -618,17 +803,31 @@ func worker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, hub 
 	if tick.IsZero() {
 		tick = decimal.New(1, -int32(priceDec(si)))
 	}
-	_ = btc.SetLeverage(ctx, sym, 1)
-
-	// Phase 2 needs the MEXC lot step before it can hedge.
+	// Phase 2 needs the MEXC lot step before it can hedge. The map comes from
+	// one bulk exchangeInfo call in main, never a per-symbol request.
 	var sm spotMeta
 	if g.Hedge {
-		meta, mErr := loadSpotMeta(ctx, mc, sym)
-		if mErr != nil {
-			st.error(sym, "spot meta: "+mErr.Error())
+		meta, ok := spotMetas[sym]
+		if !ok {
+			st.error(sym, "không có filter MEXC cho coin này")
 			return
 		}
 		sm = meta
+	}
+
+	// Leverage is set on the first entry attempt, not at startup: 450 workers
+	// calling SetLeverage together is a Binance rate-limit burst.
+	levSet := false
+	setLev := func() bool {
+		if levSet {
+			return true
+		}
+		if err := btc.SetLeverage(ctx, sym, 1); err != nil {
+			st.error(sym, "setLeverage: "+err.Error())
+			return false
+		}
+		levSet = true
+		return true
 	}
 
 	fills := 0
@@ -717,6 +916,10 @@ func worker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, hub 
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			return
+		}
+		if !setLev() {
+			<-sem
+			continue
 		}
 		lastAttemptMS = time.Now().UnixMilli()
 		var ok bool

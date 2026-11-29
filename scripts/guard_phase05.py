@@ -37,6 +37,12 @@ KEY = ENV.get("BINANCE_API_KEY", "")
 SECRET = ENV.get("BINANCE_API_SECRET", "")
 BASE = ENV.get("BINANCE_FAPI_BASE_URL", "https://fapi.binance.com").rstrip("/")
 RECV = int(ENV.get("BINANCE_RECV_WINDOW", "5000"))
+MKEY = ENV.get("MEXC_API_KEY", "")
+MSECRET = ENV.get("MEXC_API_SECRET", "")
+MBASE = ENV.get("MEXC_BASE_URL", "https://api.mexc.com").rstrip("/")
+MRECV = int(ENV.get("MEXC_RECV_WINDOW", "5000"))
+# S? d? c? t? tr??c khi ch?y: kh?ng ph?i c?a l?n ch?y n?y, guard kh?ng ??ng.
+spot_baseline: dict[str, float] = {}
 
 PARAMS = ROOT / "data" / "signal_params.json"
 STOP_FILE = ROOT / "STOP"
@@ -47,13 +53,21 @@ API = "http://127.0.0.1:8080/api/summary"
 GATE = {
     "min-z": "2.0",
     "max-z": "6.0",
-    "min-disloc-bp": "45",
+    "min-disloc-bp": "30",
 }
-MAX_ACTIVE = "3"
+MAX_ACTIVE = "8"
 COOLDOWN = "60s"
 SIZE = "10"
-PER_SYMBOL = "5"
+PER_SYMBOL = "50"
 MINUTES = "480"
+
+# Dual-maker quality gates. A taker on most pairs means the maker entry is not
+# getting filled and we are paying the spread anyway: stop and rethink.
+TAKER_LEG_LIMIT = 50.0
+SPOT_MAKER_MIN = 30.0
+MIN_PAIRS_FOR_SHARE = 20
+FEE_LIMIT_BP = 16.0
+SPOT_ORPHAN_USD = 2.0
 
 ACTIVE_LIMIT_S = 180
 OPEN_ORDER_CHECKS = 3
@@ -98,12 +112,92 @@ def binance(method, path, params=None, signed=False):
             return e.code, {"raw": body[:200]}
 
 
+def mexc(method, path, params=None, signed=False):
+    """G?i MEXC REST. Ch? k? HMAC-SHA256 tr?n ??ng query string ?? g?i."""
+    p = {k: str(v) for k, v in (params or {}).items()}
+    if signed:
+        p["timestamp"] = str(int(time.time() * 1000))
+        p.setdefault("recvWindow", str(MRECV))
+    qs = urllib.parse.urlencode(p)
+    url = MBASE + path + (("?" + qs) if qs else "")
+    headers = {"User-Agent": "Phase2BGuard/0.3"}
+    if signed:
+        sig = hmac.new(MSECRET.encode(), qs.encode(), hashlib.sha256).hexdigest()
+        url += ("&" if qs else "?") + "signature=" + sig
+        headers["X-MEXC-APIKEY"] = MKEY
+    req = urllib.request.Request(url, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        try:
+            return e.code, json.loads(body)
+        except Exception:  # noqa: BLE001
+            return e.code, {"raw": body[:200]}
+    except Exception as e:  # noqa: BLE001
+        return 0, {"raw": str(e)}
+
+
+def mexc_balances() -> dict[str, float]:
+    s, d = mexc("GET", "/api/v3/account", signed=True)
+    if s != 200 or not isinstance(d, dict):
+        return {}
+    out = {}
+    for b in d.get("balances") or []:
+        try:
+            q = float(b.get("free", "0"))
+        except Exception:  # noqa: BLE001
+            continue
+        if q > 0 and b.get("asset") != "USDT":
+            out[b["asset"]] = q
+    return out
+
+
+def spot_prices() -> dict[str, float]:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8080/api/symbols?per=500", timeout=5) as r:
+            d = json.loads(r.read().decode())
+        return {x["symbol"]: float(x.get("spot_mid") or 0) for x in (d.get("rows") or [])}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def spot_holdings() -> dict[str, tuple[float, float]]:
+    """T?i s?n spot MEXC (tr? USDT) k?m gi? tr? USD ??c t?nh."""
+    px = spot_prices()
+    out = {}
+    for asset, qty in mexc_balances().items():
+        mid = px.get(asset + "USDT", 0.0)
+        out[asset] = (qty, qty * mid)
+    return out
+
+
+def mexc_sell_market(symbol: str, qty: float) -> None:
+    q = f"{qty:.8f}".rstrip("0").rstrip(".")
+    if not q:
+        return
+    s, d = mexc("POST", "/api/v3/order",
+                {"symbol": symbol, "side": "SELL", "type": "MARKET", "quantity": q}, signed=True)
+    log(f"spot sell {symbol} qty={q} -> http={s} {str(d)[:160]}")
+
+
 def dashboard():
     try:
         with urllib.request.urlopen(API, timeout=5) as r:
             return json.loads(r.read().decode())
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)}
+
+
+def symbols_page(query: str) -> list[dict]:
+    """Đọc một trang /api/symbols; summary không còn gửi toàn bộ 450 coin."""
+    try:
+        url = API.replace("/summary", "/symbols") + "?" + query
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return json.loads(r.read().decode()).get("rows") or []
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def alive() -> bool:
@@ -147,12 +241,14 @@ def restart() -> None:
     cmd = ["setsid", "-f", "./perpscan",
            "--size", SIZE, "--per-symbol", PER_SYMBOL, "--minutes", MINUTES,
            "--max-active", MAX_ACTIVE, "--cooldown", COOLDOWN,
-           "--max-spot-spread-bp", "25", "--max-perp-spread-bp", "15",
-           "--min-disloc-to-spread", "2",
+           "--max-spot-spread-bp", "40", "--max-perp-spread-bp", "15",
+           "--min-disloc-to-spread", "1.5", "--min-trades-per-min", "60",
+           "--min-top-mult", "1.5", "--max-entry-slip-bp", "5",
+           "--entry-wait", "5s", "--requote-wait", "3s", "--leg-timeout", "8s",
            "--target-bp", "18", "--stop-bp", "15", "--stop-sigma", "1.2", "--max-hold", "30m",
            "--hedge", "--min-residual-bp", "10", "--target-net-bp", "25",
            "--basis-stop-bp", "15", "--spot-exit-wait", "30s",
-           "--max-zone-minutes", "30",
+           "--max-zone-minutes", "90",
            "--params", "data/signal_params.json", "--listen", ":8080"]
     for k, v in GATE.items():
         cmd += ["--" + k, v]
@@ -213,9 +309,12 @@ def main() -> None:
         log("STOP tồn tại từ trước — guard không chạy. Xoá STOP để chạy lại.")
         sys.exit(0)
 
+    global spot_baseline
     hedge_base = 0
     syms = symbols_from_params()
-    log(f"guard start | coin={len(syms)} | duration={args.duration or 'vô hạn'}s")
+    spot_baseline = mexc_balances()
+    log(f"guard start | coin={len(syms)} | duration={args.duration or 'vô hạn'}s | "
+        f"spot baseline {len(spot_baseline)} tài sản có sẵn")
     if not syms:
         log("CẢNH BÁO: chưa đọc được params; sẽ thử lại")
 
@@ -228,6 +327,8 @@ def main() -> None:
     feed_restarts = 0
     last_log = 0.0
     last_params_warn = 0.0
+    last_spot_check = 0.0
+    spot_orphan_hits = 0
     hedge_base = 0
     end = time.time() + args.duration if args.duration > 0 else float("inf")
 
@@ -265,8 +366,8 @@ def main() -> None:
             feed_bad = 0
 
         ov = d.get("overview", {})
-        syms_live = d.get("symbols") or []
-        for s in syms_live:
+        syms_live = symbols_page("filter=active&per=100")
+        for s in syms_live + symbols_page("filter=error&per=100"):
             sym = s.get("symbol")
             if s.get("last_error"):
                 msg = str(s["last_error"])
@@ -292,13 +393,35 @@ def main() -> None:
                 notional = float(f.get("p_fill", "0")) * float(f.get("qty", "0"))
                 # Expected round trip is maker entry 2 bp + taker exit 5 bp = 7 bp.
                 # Anything above 12 bp means we paid taker on entry (10 bp) or worse.
-                if notional > 0 and fee / notional * 10000 > 12:
+                if notional > 0 and fee / notional * 10000 > FEE_LIMIT_BP:
                     close_all(f"phí bất thường {f.get('symbol')} {fee}")
             except Exception:  # noqa: BLE001
                 pass
             log(f"fill {f.get('symbol')} z={f.get('z')} disloc={f.get('disloc_bp')} "
                 f"mo10={f.get('markout10')} mo60={f.get('markout60')} "
                 f"fee={f.get('fee')} maker={f.get('maker')}")
+
+        wf = ov.get("waterfall") or {}
+        if int(wf.get("n") or 0) >= MIN_PAIRS_FOR_SHARE:
+            if float(wf.get("taker_leg_share") or 0) > TAKER_LEG_LIMIT:
+                close_all(f"taker leg {wf.get('taker_leg_share'):.0f}% > {TAKER_LEG_LIMIT:.0f}% "
+                          f"trên {wf.get('n')} cặp — chân maker không khớp")
+            if float(wf.get("spot_maker_share") or 100) < SPOT_MAKER_MIN:
+                log(f"CẢNH BÁO: spot maker chỉ {wf.get('spot_maker_share'):.0f}% "
+                    f"< {SPOT_MAKER_MIN:.0f}% trên {wf.get('n')} cặp")
+
+        if time.time() - last_spot_check >= 60:
+            last_spot_check = time.time()
+            new_spot = {a: v for a, v in spot_holdings().items()
+                        if a not in spot_baseline and v[1] >= SPOT_ORPHAN_USD}
+            if new_spot:
+                spot_orphan_hits += 1
+                desc = ", ".join(f"{a}:{q:.6f}(${u:.1f})" for a, (q, u) in new_spot.items())
+                log(f"spot mồ côi? {desc} (lần {spot_orphan_hits})")
+                if spot_orphan_hits >= 2:
+                    close_all(f"spot mồ côi: {desc}")
+            else:
+                spot_orphan_hits = 0
 
         if len(fill_rows) >= FILL_MARKOUT_MIN_N:
             mo60 = sum(float(x.get("markout60", 0)) for x in fill_rows) / len(fill_rows)

@@ -37,9 +37,10 @@ func main() {
 	symbolsFile := flag.String("symbols-file", "", "file JSON từ cmd/universe (dùng trường symbols)")
 	minutes := flag.Int("minutes", 4320, "số phút nến 1m tải về (3 ngày)")
 	evalMinutes := flag.Int("eval-minutes", 2880, "số phút gần nhất dùng để đếm cơ hội (2 ngày)")
-	minOpps := flag.Float64("min-opps-per-day", 2, "số phút thoả gate mỗi ngày tối thiểu")
-	minSigmaBP := flag.Float64("min-sigma-bp", 5, "sigma tối thiểu (bp) để z=2 có thể chạm 30bp")
-	limit := flag.Int("limit", 40, "số coin tối đa giữ lại")
+	minOpps := flag.Float64("min-opps-per-day", 0, "số phút thoả gate mỗi ngày tối thiểu (0 = không lọc)")
+	minSigmaBP := flag.Float64("min-sigma-bp", 0, "sigma tối thiểu (bp), 0 = không lọc")
+	limit := flag.Int("limit", 0, "số coin tối đa giữ lại, 0 = tất cả")
+	seedMinutes := flag.Int("seed-minutes", 720, "số mẫu basis_bp lưu vào params (window live vẫn 1440 phút)")
 	out := flag.String("out", "data/signal_params.json", "file params đầu ra")
 	pause := flag.Duration("sleep", 250*time.Millisecond, "nghỉ giữa các coin để tránh rate limit")
 	minZ := flag.Float64("min-z", 2.0, "z tối thiểu của gate (phải khớp runner)")
@@ -84,6 +85,10 @@ func main() {
 			continue
 		}
 		p := sigpkg.Summarize(sym, series, sigpkg.DefaultWindowMinutes, gate, *evalMinutes)
+		if *seedMinutes > 0 && len(p.BasisBP) > *seedMinutes {
+			p.BasisBP = p.BasisBP[len(p.BasisBP)-*seedMinutes:]
+			p.Bars = len(p.BasisBP)
+		}
 		results = append(results, p)
 		if i%10 == 0 || i == len(symbols)-1 {
 			fmt.Printf("  … %d/%d coin (%s)\n", i+1, len(symbols), time.Since(started).Round(time.Second))
@@ -109,7 +114,7 @@ func main() {
 		}
 		return passing[i].OppsPerDay > passing[j].OppsPerDay
 	})
-	if len(passing) > *limit {
+	if *limit > 0 && len(passing) > *limit {
 		for _, p := range passing[*limit:] {
 			rejected[p.Symbol] = fmt.Sprintf("ngoài top %d theo số cơ hội/ngày", *limit)
 		}

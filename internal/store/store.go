@@ -76,6 +76,11 @@ type Position struct {
 	LegRiskBP       float64
 	BasisEntryBP    float64
 	BasisExitBP     float64
+
+	// Phase 2B (dual maker) fields.
+	LegGapMS       int64
+	TakerLegs      int
+	SpotEntryMaker bool
 }
 
 // Leg is one order of a pair, kept separately so a loss can be attributed.
@@ -193,6 +198,9 @@ var migrations = []string{
 	`ALTER TABLE positions ADD COLUMN leg_risk_bp REAL`,
 	`ALTER TABLE positions ADD COLUMN basis_entry_bp REAL`,
 	`ALTER TABLE positions ADD COLUMN basis_exit_bp REAL`,
+	`ALTER TABLE positions ADD COLUMN leg_gap_ms INTEGER`,
+	`ALTER TABLE positions ADD COLUMN taker_legs INTEGER DEFAULT 0`,
+	`ALTER TABLE positions ADD COLUMN spot_entry_maker INTEGER DEFAULT 1`,
 }
 
 // Open creates or opens the database and applies the schema.
@@ -263,15 +271,21 @@ func (s *Store) OpenPosition(p Position) error {
 	if p.Hedged {
 		hedged = 1
 	}
+	spotMaker := 0
+	if p.SpotEntryMaker {
+		spotMaker = 1
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO positions(
 		   probe_id, run_id, coin, t_open_ms, p_open, qty, notional_usdt, z, disloc_bp,
 		   order_id, status, fee_entry_usdt, latency_ms, maker,
-		   hedged, spot_entry_px, spot_qty, fee_spot_entry, spot_slip_entry_bp, basis_entry_bp)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		   hedged, spot_entry_px, spot_qty, fee_spot_entry, spot_slip_entry_bp, basis_entry_bp,
+		   leg_gap_ms, taker_legs, spot_entry_maker)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		p.ProbeID, p.RunID, p.Coin, p.TOpenMS, p.POpen, p.Qty, p.Notional, p.Z, p.DislocBP,
 		p.OrderID, p.Status, p.FeeEntry, p.LatencyMS, maker,
-		hedged, p.SpotEntryPx, p.SpotQty, p.FeeSpotEntry, p.SpotSlipEntryBP, p.BasisEntryBP)
+		hedged, p.SpotEntryPx, p.SpotQty, p.FeeSpotEntry, p.SpotSlipEntryBP, p.BasisEntryBP,
+		p.LegGapMS, p.TakerLegs, spotMaker)
 	return err
 }
 
@@ -305,11 +319,12 @@ const closedCols = `probe_id, run_id, coin, t_open_ms, p_open, qty, notional_usd
 	COALESCE(hedged,0), COALESCE(spot_entry_px,''), COALESCE(spot_exit_px,''), COALESCE(spot_qty,''),
 	COALESCE(fee_spot_entry,'0'), COALESCE(fee_spot_exit,'0'),
 	COALESCE(spot_slip_entry_bp,0), COALESCE(spot_slip_exit_bp,0), COALESCE(leg_risk_bp,0),
-	COALESCE(basis_entry_bp,0), COALESCE(basis_exit_bp,0)`
+	COALESCE(basis_entry_bp,0), COALESCE(basis_exit_bp,0),
+	COALESCE(leg_gap_ms,0), COALESCE(taker_legs,0), COALESCE(spot_entry_maker,1)`
 
 func scanPosition(rows *sql.Rows) (Position, error) {
 	var p Position
-	var maker, hedged int
+	var maker, hedged, spotMaker int
 	err := rows.Scan(&p.ProbeID, &p.RunID, &p.Coin, &p.TOpenMS, &p.POpen, &p.Qty, &p.Notional,
 		&p.Z, &p.DislocBP, &p.OrderID, &p.Status, &p.TCloseMS, &p.PClose, &p.CloseOrder,
 		&p.FeeEntry, &p.FeeExit, &p.NetBP, &p.NetUSDT, &p.HedgedGrossBP,
@@ -319,8 +334,10 @@ func scanPosition(rows *sql.Rows) (Position, error) {
 		&hedged, &p.SpotEntryPx, &p.SpotExitPx, &p.SpotQty,
 		&p.FeeSpotEntry, &p.FeeSpotExit,
 		&p.SpotSlipEntryBP, &p.SpotSlipExitBP, &p.LegRiskBP,
-		&p.BasisEntryBP, &p.BasisExitBP)
+		&p.BasisEntryBP, &p.BasisExitBP,
+		&p.LegGapMS, &p.TakerLegs, &spotMaker)
 	p.Maker = maker == 1
+	p.SpotEntryMaker = spotMaker == 1
 	p.Hedged = hedged == 1
 	return p, err
 }
@@ -423,6 +440,9 @@ type Waterfall struct {
 	NetBP          float64 `json:"net_bp"`
 	NetUSDT        float64 `json:"net_usdt"`
 	HedgeFails     int     `json:"hedge_fails"`
+	SpotMakerShare float64 `json:"spot_maker_share"`
+	TakerLegShare  float64 `json:"taker_leg_share"`
+	LegGapMS       float64 `json:"leg_gap_ms"`
 }
 
 func (s *Store) Waterfall(n int) (Waterfall, error) {
@@ -432,16 +452,22 @@ func (s *Store) Waterfall(n int) (Waterfall, error) {
 	row := s.db.QueryRow(`
 		SELECT COUNT(*),
 		       COALESCE(AVG(basis_entry_bp - basis_exit_bp),0),
-		       COALESCE(AVG((COALESCE(fee_entry_usdt,'0') + COALESCE(fee_exit_usdt,'0'))),0),
+		       COALESCE(AVG((COALESCE(fee_entry_usdt,'0') + COALESCE(fee_exit_usdt,'0')
+		                     + COALESCE(fee_spot_entry,'0') + COALESCE(fee_spot_exit,'0'))
+		                    / CAST(notional_usdt AS REAL) * 10000),0),
 		       COALESCE(AVG(spot_slip_entry_bp + spot_slip_exit_bp),0),
 		       COALESCE(AVG(leg_risk_bp),0),
 		       COALESCE(AVG(net_bp),0),
-		       COALESCE(SUM(CAST(net_usdt AS REAL)),0)
+		       COALESCE(SUM(CAST(net_usdt AS REAL)),0),
+		       COALESCE(AVG(spot_entry_maker),1)*100,
+		       COALESCE(AVG(taker_legs),0)*50,
+		       COALESCE(AVG(leg_gap_ms),0)
 		FROM (SELECT * FROM positions WHERE status='closed' AND hedged=1
 		      ORDER BY t_close_ms DESC LIMIT ?)`, n)
 	var w Waterfall
 	if err := row.Scan(&w.N, &w.BasisCaptureBP, &w.FeeBP, &w.SpotSlipBP,
-		&w.LegRiskBP, &w.NetBP, &w.NetUSDT); err != nil {
+		&w.LegRiskBP, &w.NetBP, &w.NetUSDT,
+		&w.SpotMakerShare, &w.TakerLegShare, &w.LegGapMS); err != nil {
 		return w, err
 	}
 	return w, nil

@@ -1,0 +1,113 @@
+package main
+
+import (
+	"testing"
+
+	"github.com/Nguyen15idhue/ArbitrageScalp/internal/live"
+	"github.com/Nguyen15idhue/ArbitrageScalp/internal/mexc"
+	"github.com/shopspring/decimal"
+)
+
+func dec(s string) decimal.Decimal {
+	d, err := decimal.NewFromString(s)
+	if err != nil {
+		panic(err)
+	}
+	return d
+}
+
+// bullaBook is a real MEXC spot snapshot for BULLAUSDT: $14 at the touch but
+// levels 2-4 within 0.1 bp, then an 18-30 bp gap. It is the case that showed
+// level-1 "top of book" is the wrong liquidity measure.
+func bullaBook() ([]mexc.DepthLevel, []mexc.DepthLevel) {
+	bids := [][2]string{
+		{"0.047907", "283.63"}, {"0.047906", "104.37"}, {"0.047905", "283.63"},
+		{"0.047904", "5000.00"}, {"0.047820", "1608.39"}, {"0.047819", "8342.00"},
+		{"0.047756", "8342.00"}, {"0.047700", "419.28"}, {"0.047676", "2216.60"},
+		{"0.047675", "144.00"},
+	}
+	asks := [][2]string{
+		{"0.048049", "513.38"}, {"0.048050", "5000.00"}, {"0.048196", "821.83"},
+		{"0.048197", "985.71"}, {"0.048203", "8304.00"}, {"0.048269", "8304.00"},
+		{"0.048635", "1078.21"}, {"0.048655", "370.00"}, {"0.048745", "710.36"},
+		{"0.048748", "1045.00"},
+	}
+	to := func(rows [][2]string) []mexc.DepthLevel {
+		out := make([]mexc.DepthLevel, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, mexc.DepthLevel{Price: dec(r[0]), Qty: dec(r[1])})
+		}
+		return out
+	}
+	return to(bids), to(asks)
+}
+
+func TestWalkSlipSmallOrdersAreFree(t *testing.T) {
+	bids, asks := bullaBook()
+	for _, usd := range []float64{10, 25, 50, 100, 200} {
+		if bp := walkSlip(asks, usd, true); bp > 1.0 {
+			t.Fatalf("mua $%.0f trượt %.2f bp, phải <= 1 bp", usd, bp)
+		}
+		if bp := walkSlip(bids, usd, false); bp > 1.0 {
+			t.Fatalf("bán $%.0f trượt %.2f bp, phải <= 1 bp", usd, bp)
+		}
+	}
+}
+
+func TestWalkSlipLargeOrderHitsTheGap(t *testing.T) {
+	bids, asks := bullaBook()
+	// $500 must eat through the 18-30 bp gap: this is the number that says
+	// "do not scale size on this book", not the $14 at the touch.
+	if bp := walkSlip(asks, 500, true); bp < 5 {
+		t.Fatalf("mua $500 trượt %.2f bp, phải >= 5 bp", bp)
+	}
+	if bp := walkSlip(bids, 500, false); bp < 5 {
+		t.Fatalf("bán $500 trượt %.2f bp, phải >= 5 bp", bp)
+	}
+}
+
+func TestWalkSlipRejectsSizeBeyondVisibleBook(t *testing.T) {
+	_, asks := bullaBook()
+	if bp := walkSlip(asks, 1e6, true); bp < 1e8 {
+		t.Fatalf("size vượt sổ phải trả về xấu nhất, nhận %.1f", bp)
+	}
+	if bp := walkSlip(nil, 10, true); bp < 1e8 {
+		t.Fatalf("sổ rỗng phải trả về xấu nhất, nhận %.1f", bp)
+	}
+}
+
+func TestDecideFallback(t *testing.T) {
+	cases := []struct {
+		name               string
+		perp, spot, inGate bool
+		want               fallbackAction
+	}{
+		{"cả hai khớp", true, true, true, actMiss},
+		{"cả hai khớp, disloc mất", true, true, false, actMiss},
+		{"không chân nào khớp", false, false, true, actMiss},
+		{"chỉ perp, còn edge", true, false, true, actCompleteSpot},
+		{"chỉ perp, edge mất", true, false, false, actUnwindPerp},
+		{"chỉ spot, còn edge", false, true, true, actCompletePerp},
+		{"chỉ spot, edge mất", false, true, false, actUnwindSpot},
+	}
+	for _, c := range cases {
+		if got := decideFallback(c.perp, c.spot, c.inGate); got != c.want {
+			t.Errorf("%s: nhận %v, cần %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestTopUSDTTakesTheThinnerSide(t *testing.T) {
+	q := live.Quote{
+		Bid: dec("1"), BidQty: dec("100"),
+		Ask: dec("1.001"), AskQty: dec("5"),
+	}
+	// Ask side is thinner: 5 * 1.001 = 5.005.
+	if got := topUSDT(q); got < 5.0 || got > 5.01 {
+		t.Fatalf("topUSDT = %.3f, cần 5.005", got)
+	}
+	// Crossed / empty book must read as zero, never as a number.
+	if got := topUSDT(live.Quote{}); got != 0 {
+		t.Fatalf("sổ rỗng trả về %.3f, cần 0", got)
+	}
+}

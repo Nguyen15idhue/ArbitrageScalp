@@ -1,14 +1,21 @@
 // Package live keeps the latest best bid/ask per symbol and venue, fed by
 // websocket streams. It replaces REST bookTicker polling, which MEXC's edge
 // blocks when polled per-symbol in a tight loop.
+//
+// The hub is sharded by symbol: at 450+ coins the feeds push >10k updates per
+// second, and a single global lock turns every quote into a contention point
+// between the writers and the 450 workers reading it.
 package live
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shopspring/decimal"
 )
+
+const shards = 16
 
 // Quote is the latest top-of-book for one symbol on one venue.
 type Quote struct {
@@ -47,45 +54,66 @@ func (q Quote) AgeMS(nowMS int64) int64 {
 	return nowMS - q.RecvMS
 }
 
+type shard struct {
+	mu   sync.RWMutex
+	spot map[string]Quote
+	perp map[string]Quote
+	subs map[string]chan struct{}
+}
+
 // Hub holds the last spot (MEXC) and perp (Binance) quote per symbol.
 // Safe for concurrent use; one writer per venue is expected.
 type Hub struct {
-	mu     sync.RWMutex
-	spot   map[string]Quote
-	perp   map[string]Quote
-	subs   map[string]chan struct{}
+	sh    [shards]shard
+	t0    time.Time
+	sUpd  atomic.Uint64
+	pUpd  atomic.Uint64
+	sLast atomic.Int64
+	pLast atomic.Int64
+
 	rateMu sync.Mutex
 	rates  map[string]*rate
-	sUpd   uint64
-	pUpd   uint64
-	sLast  int64
-	pLast  int64
 }
 
 func NewHub() *Hub {
-	return &Hub{
-		spot:  map[string]Quote{},
-		perp:  map[string]Quote{},
-		subs:  map[string]chan struct{}{},
-		rates: map[string]*rate{},
+	h := &Hub{t0: time.Now(), rates: map[string]*rate{}}
+	for i := range h.sh {
+		h.sh[i].spot = map[string]Quote{}
+		h.sh[i].perp = map[string]Quote{}
+		h.sh[i].subs = map[string]chan struct{}{}
 	}
+	return h
 }
+
+// shardOf is FNV-1a over the symbol, inlined to avoid an allocation per quote.
+func shardOf(sym string) uint32 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(sym); i++ {
+		h ^= uint32(sym[i])
+		h *= 16777619
+	}
+	return h % shards
+}
+
+func (h *Hub) shard(sym string) *shard { return &h.sh[shardOf(sym)] }
 
 // Subscribe returns a coalescing wake-up channel for one symbol: a send happens
 // at most once per pending notification, so a slow consumer never blocks the
 // feed and never builds a backlog.
 func (h *Hub) Subscribe(symbol string) <-chan struct{} {
 	ch := make(chan struct{}, 1)
-	h.mu.Lock()
-	h.subs[symbol] = ch
-	h.mu.Unlock()
+	sh := h.shard(symbol)
+	sh.mu.Lock()
+	sh.subs[symbol] = ch
+	sh.mu.Unlock()
 	return ch
 }
 
 func (h *Hub) notify(symbol string) {
-	h.mu.RLock()
-	ch, ok := h.subs[symbol]
-	h.mu.RUnlock()
+	sh := h.shard(symbol)
+	sh.mu.RLock()
+	ch, ok := sh.subs[symbol]
+	sh.mu.RUnlock()
 	if !ok {
 		return
 	}
@@ -100,11 +128,12 @@ func (h *Hub) SetSpot(q Quote) {
 		q.RecvMS = time.Now().UnixMilli()
 	}
 	q.Venue = "mexc"
-	h.mu.Lock()
-	h.spot[q.Symbol] = q
-	h.sUpd++
-	h.sLast = q.RecvMS
-	h.mu.Unlock()
+	sh := h.shard(q.Symbol)
+	sh.mu.Lock()
+	sh.spot[q.Symbol] = q
+	sh.mu.Unlock()
+	h.sUpd.Add(1)
+	h.sLast.Store(q.RecvMS)
 	h.notify(q.Symbol)
 }
 
@@ -113,25 +142,28 @@ func (h *Hub) SetPerp(q Quote) {
 		q.RecvMS = time.Now().UnixMilli()
 	}
 	q.Venue = "binance"
-	h.mu.Lock()
-	h.perp[q.Symbol] = q
-	h.pUpd++
-	h.pLast = q.RecvMS
-	h.mu.Unlock()
+	sh := h.shard(q.Symbol)
+	sh.mu.Lock()
+	sh.perp[q.Symbol] = q
+	sh.mu.Unlock()
+	h.pUpd.Add(1)
+	h.pLast.Store(q.RecvMS)
 	h.notify(q.Symbol)
 }
 
 func (h *Hub) Spot(symbol string) (Quote, bool) {
-	h.mu.RLock()
-	q, ok := h.spot[symbol]
-	h.mu.RUnlock()
+	sh := h.shard(symbol)
+	sh.mu.RLock()
+	q, ok := sh.spot[symbol]
+	sh.mu.RUnlock()
 	return q, ok
 }
 
 func (h *Hub) Perp(symbol string) (Quote, bool) {
-	h.mu.RLock()
-	q, ok := h.perp[symbol]
-	h.mu.RUnlock()
+	sh := h.shard(symbol)
+	sh.mu.RLock()
+	q, ok := sh.perp[symbol]
+	sh.mu.RUnlock()
 	return q, ok
 }
 
@@ -199,25 +231,34 @@ func (h *Hub) advance(r *rate, sec int64) {
 
 // Health reports feed liveness so the dashboard can show data problems.
 type Health struct {
-	SpotUpdates   uint64 `json:"spot_updates"`
-	PerpUpdates   uint64 `json:"perp_updates"`
-	SpotLastAgeMS int64  `json:"spot_last_age_ms"`
-	PerpLastAgeMS int64  `json:"perp_last_age_ms"`
+	SpotUpdates   uint64  `json:"spot_updates"`
+	PerpUpdates   uint64  `json:"perp_updates"`
+	SpotLastAgeMS int64   `json:"spot_last_age_ms"`
+	PerpLastAgeMS int64   `json:"perp_last_age_ms"`
+	UptimeS       int64   `json:"uptime_s"`
+	SyncPerS      float64 `json:"sync_per_s"`
 }
 
 func (h *Hub) Health(nowMS int64) Health {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
 	age := func(ts int64) int64 {
 		if ts == 0 {
 			return -1
 		}
 		return nowMS - ts
 	}
+	up := h.sUpd.Load()
+	pp := h.pUpd.Load()
+	upS := int64(time.Since(h.t0).Seconds())
+	rate := 0.0
+	if upS > 0 {
+		rate = float64(up+pp) / float64(upS)
+	}
 	return Health{
-		SpotUpdates:   h.sUpd,
-		PerpUpdates:   h.pUpd,
-		SpotLastAgeMS: age(h.sLast),
-		PerpLastAgeMS: age(h.pLast),
+		SpotUpdates:   up,
+		PerpUpdates:   pp,
+		SpotLastAgeMS: age(h.sLast.Load()),
+		PerpLastAgeMS: age(h.pLast.Load()),
+		UptimeS:       upS,
+		SyncPerS:      rate,
 	}
 }

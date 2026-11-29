@@ -9,7 +9,8 @@ import math
 import sys
 
 MIN_COINS = 5
-MIN_SAMPLES = 1000
+# fitparams lưu 720 mẫu (seed-minutes) để params gọn; cửa sổ live vẫn 1440 phút.
+MIN_SAMPLES = 600
 
 
 def main(path: str) -> int:

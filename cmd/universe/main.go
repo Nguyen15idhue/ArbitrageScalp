@@ -16,10 +16,17 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// universe builds the candidate list for the perp-maker probe: symbols that
-// exist on both MEXC spot and Binance USDⓈ-M perp and are liquid enough that a
-// $5 maker order is noise. It only uses bulk endpoints (2 calls per venue), so
-// it never looks like scraping.
+// universe builds the candidate list for the perp-maker probe: every symbol
+// that exists and is tradable on both MEXC spot and Binance USDⓈ-M perp.
+//
+// Only tradeability is checked here. Spread and top-of-book are deliberately
+// NOT filters: both vary 0.3x-5x within hours for the same coin, so filtering
+// on a single snapshot silently removes the coins that dislocate the most (that
+// is how BULLA, DYM and JST were lost). Those two conditions are enforced at
+// entry time from the live websocket quote instead.
+//
+// It only uses bulk endpoints (2 calls per venue), so it never looks like
+// scraping. A threshold of 0 disables that filter.
 type row struct {
 	Symbol       string  `json:"symbol"`
 	MEXCVolM     float64 `json:"mexc_vol_m_usdt"`
@@ -55,13 +62,13 @@ var stableBase = map[string]bool{
 
 func main() {
 	var (
-		minMEXCVol  = flag.Float64("min-mexc-vol", 5_000_000, "MEXC spot 24h quote volume tối thiểu (USDT)")
-		minPerpVol  = flag.Float64("min-perp-vol", 20_000_000, "Binance perp 24h quote volume tối thiểu (USDT)")
-		maxSpotSprd = flag.Float64("max-spot-spread-bp", 12, "spread spot MEXC tối đa (bp)")
-		maxPerpSprd = flag.Float64("max-perp-spread-bp", 5, "spread perp Binance tối đa (bp)")
-		minTop      = flag.Float64("min-top-usdt", 200, "notional top-of-book tối thiểu mỗi bên (USDT)")
-		minTrades   = flag.Int64("min-perp-trades", 5000, "số lệnh khớp 24h tối thiểu trên perp (sổ lệnh thật sự sống)")
-		limit       = flag.Int("limit", 80, "số symbol tối đa đưa vào bước fit")
+		minMEXCVol  = flag.Float64("min-mexc-vol", 50_000, "MEXC spot 24h quote volume tối thiểu (USDT), 0 = tắt")
+		minPerpVol  = flag.Float64("min-perp-vol", 200_000, "Binance perp 24h quote volume tối thiểu (USDT), 0 = tắt")
+		maxSpotSprd = flag.Float64("max-spot-spread-bp", 0, "spread spot MEXC tối đa (bp), 0 = tắt")
+		maxPerpSprd = flag.Float64("max-perp-spread-bp", 0, "spread perp Binance tối đa (bp), 0 = tắt")
+		minTop      = flag.Float64("min-top-usdt", 0, "notional top-of-book tối thiểu mỗi bên (USDT), 0 = tắt")
+		minTrades   = flag.Int64("min-perp-trades", 500, "số lệnh khớp 24h tối thiểu trên perp, 0 = tắt")
+		limit       = flag.Int("limit", 0, "số symbol tối đa, 0 = tất cả")
 		outJSON     = flag.String("out", "data/universe.json", "file JSON đầu ra")
 		outTXT      = flag.String("out-txt", "data/universe.txt", "file danh sách symbol")
 	)
@@ -142,24 +149,30 @@ func main() {
 		if !ok {
 			continue
 		}
-		mVol := m.QuoteVolume.InexactFloat64() / 1e6
-		bVol := b.QuoteVolume.InexactFloat64() / 1e6
-		if mVol < *minMEXCVol/1e6 || bVol < *minPerpVol/1e6 {
+		mVol := m.QuoteVolume.InexactFloat64()
+		bVol := b.QuoteVolume.InexactFloat64()
+		if *minMEXCVol > 0 && mVol < *minMEXCVol {
 			continue
 		}
-		if b.Count < *minTrades {
+		if *minPerpVol > 0 && bVol < *minPerpVol {
+			continue
+		}
+		if *minTrades > 0 && b.Count < *minTrades {
 			continue
 		}
 		ss := spreadBP(m.BidPrice, m.AskPrice)
 		ps := spreadBP(bk.BidPrice, bk.AskPrice)
-		if ss > *maxSpotSprd || ps > *maxPerpSprd {
+		if *maxSpotSprd > 0 && ss > *maxSpotSprd {
+			continue
+		}
+		if *maxPerpSprd > 0 && ps > *maxPerpSprd {
 			continue
 		}
 		top := minF(topNotionalMEXC(m), topNotionalBin(bk))
-		if top < *minTop {
+		if *minTop > 0 && top < *minTop {
 			continue
 		}
-		rows = append(rows, row{sym, mVol, bVol, ss, ps, top})
+		rows = append(rows, row{sym, mVol / 1e6, bVol / 1e6, ss, ps, top})
 	}
 
 	// Rank by the weaker of the two venues' volume so a symbol has to be
@@ -172,7 +185,7 @@ func main() {
 		return a > b
 	})
 	total := len(rows)
-	if len(rows) > *limit {
+	if *limit > 0 && len(rows) > *limit {
 		rows = rows[:*limit]
 	}
 
