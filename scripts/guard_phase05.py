@@ -72,7 +72,7 @@ MIN_PAIRS_FOR_SHARE = 20
 FEE_LIMIT_BP = 26.0
 SPOT_ORPHAN_USD = 2.0
 
-ACTIVE_LIMIT_S = 180
+ACTIVE_LIMIT_S = 5 * 3600
 OPEN_ORDER_CHECKS = 3
 FEED_DEAD_MS = 60_000
 FEED_RESTART_LIMIT = 3
@@ -360,7 +360,15 @@ def close_all(reason: str) -> None:
             log(f"close {p['symbol']} amt={amt} -> {s2} {r2}")
 
     # Spot: ban moi asset dang giao dich, khong phu thuoc gia hay dashboard.
-    sold = sell_orphans(holdings, symbols_from_params())
+    live = set()
+    try:
+        dd = dashboard()
+        live = {p.get("symbol") for p in (dd.get("positions") or [])}
+    except Exception:  # noqa: BLE001
+        pass
+    held_assets = {sym[:-4] for sym in live if sym.endswith("USDT")}
+    sold = sell_orphans({a: v for a, v in holdings.items() if a not in held_assets},
+                        symbols_from_params())
     log(f"spot da ban: {', '.join(sold) or 'khong co'}")
 
     time.sleep(2)
@@ -498,8 +506,10 @@ def main() -> None:
 
         if time.time() - last_spot_check >= 60:
             last_spot_check = time.time()
+            held_coins = {p.get("symbol") for p in (d.get("positions") or [])}
             new_spot = {a: v for a, v in spot_holdings().items()
-                        if a not in spot_baseline and v[1] >= SPOT_ORPHAN_USD}
+                        if (a + "USDT") not in held_coins
+                        and a not in spot_baseline and v[1] >= SPOT_ORPHAN_USD}
             if new_spot:
                 spot_orphan_hits += 1
                 desc = ", ".join(f"{a}:{q:.6f}(${u:.1f})" for a, (q, u) in new_spot.items())
