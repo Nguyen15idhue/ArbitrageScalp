@@ -290,6 +290,16 @@ func sellSpotExit(ctx context.Context, mc *mexc.Client, sym string, qty, lot, as
 		}
 	}
 	if remaining.IsPositive() {
+		// A market sell into a thin book costs more than the whole edge
+		// (LDO paid 8 bp fee + 17 bp slip). Leave the rest to the 5 s janitor,
+		// which retries with a fresh book, and only cross when it is cheap.
+		slip, e := spotSlipBP(ctx, mc, sym, remaining.Mul(price).InexactFloat64(), 20)
+		if e != nil || slip > 15 {
+			fmt.Printf("%s sellSpotExit: giu %s lai, so mong (%.1fbp)\n", sym, remaining, slip)
+			return filled, px, fee, orderIDs, nil
+		}
+	}
+	if remaining.IsPositive() {
 		// Fallback: taker sell the remainder, whatever it costs.
 		o2, merr := mc.PlaceOrder(ctx, mexc.OrderRequest{
 			Symbol: sym, Side: "SELL", Type: "MARKET", Quantity: remaining.String(),
@@ -1591,6 +1601,13 @@ func runHedgedPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 	spNow, ppNow, _ := sig.Snapshot(time.Now().UnixMilli())
 	spotAsk := spNow.Ask
 	soldQty, spotExitPx, spotFeeExit, _, serr := sellSpotExit(ctx, mc, sym, spotQty, sm.lot, spotAsk, spNow.Mid(), g.SpotExitWait)
+	if soldQty.LessThan(spotQty.Mul(decimal.NewFromFloat(0.98))) {
+		rest := spotQty.Sub(soldQty)
+		if rest.IsPositive() {
+			st.addPendingUnwind(pendingUnwind{Sym: sym, Qty: rest, Mid: spNow.Mid()})
+			st.raiseAlert("warn", "chờ sổ tốt để bán nốt spot "+sym)
+		}
+	}
 	if serr != nil {
 		st.error(sym, "close spot: "+serr.Error())
 	}
