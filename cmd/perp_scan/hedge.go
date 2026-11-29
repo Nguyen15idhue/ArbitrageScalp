@@ -1165,6 +1165,10 @@ func runHedgedPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 	// Exit on the basis (the pair is market neutral). Four ways out.
 	d0 := disloc
 	deadline := tFill + g.MaxHold.Milliseconds()
+	// Mark-to-market of the pair while we hold it. Without this there is no way
+	// to answer whether exiting early leaves money on the table.
+	mfe, mae := 0.0, 0.0
+	var tMFE, tMAE int64
 	reason := "timeout"
 	var mid10, mid60 decimal.Decimal
 	var basisExit float64
@@ -1198,6 +1202,13 @@ func runHedgedPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 		gross := (pf.InexactFloat64()-pp.Mid().InexactFloat64())/pf.InexactFloat64()*10000 +
 			(sp.Mid().InexactFloat64()-spotPx.InexactFloat64())/spotPx.InexactFloat64()*10000
 		fees := entryFee.Add(spotFeeEntry).InexactFloat64() / notional.InexactFloat64() * 10000
+		netNow := gross - fees
+		if netNow > mfe {
+			mfe, tMFE = netNow, now
+		}
+		if -netNow > mae {
+			mae, tMAE = -netNow, now
+		}
 		if nowDisloc <= g.MinResidualBP {
 			reason = "converged"
 			break
@@ -1351,6 +1362,10 @@ func runHedgedPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 	pos.LegRiskBP = ent.basisEntry - basisExit - (perpGross + spotGross)
 	pos.NetBP = netBP
 	pos.NetUSDT = netUSDT.String()
+	pos.MFEBP = mfe
+	pos.MAEBP = mae
+	pos.TMFEms = tMFE
+	pos.TMAEms = tMAE
 	pos.Markout10 = mo10
 	pos.Markout60 = mo60
 	pos.TTFms = tFill - tPlace
@@ -1362,6 +1377,7 @@ func runHedgedPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 		Qty: perpQty.String(), TTFms: tFill - tPlace, Markout10: mo10, Markout60: mo60,
 		Fee: feeTotal.String(), Maker: ent.perpMaker, LatencyMS: latencyMS,
 		HoldMS: tClose - tFill, ExitReason: reason, NetBP: netBP, NetUSDT: netUSDT.String(),
+		MFEBP: mfe, MAEBP: mae, TMFEms: tMFE, TMAEms: tMAE,
 		OrderID: ent.perpID, CloseOrdID: closeID, Hedged: true,
 		SpotEntryPx: spotPx.String(), SpotExitPx: spotExitPx.String()})
 	return true
