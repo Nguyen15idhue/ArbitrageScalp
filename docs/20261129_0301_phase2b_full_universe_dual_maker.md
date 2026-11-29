@@ -615,5 +615,27 @@ lợi nhuận/rủi ro; hạ tiếp chỉ làm net về 0 mà không thêm mẫu
 Cấu hình đang chạy: `444 coin · size $10 · 8 slot · z 1,5–6 · disloc ≥ 30 bp ·
 spread spot ≤ 40 bp · SNR 1,5 · trades ≥ 60/phút · cooldown 30 s`.
 
+### 2026-11-29 04:13–04:23 — Giám sát 10 phút sau khi sửa + nới
+
+| Phút | CPU | RSS | Dashboard | coin ok | z trong zone | Attempts |
+|---:|---:|---:|---:|---:|---:|---:|
+| 04:13 | 31,9 % | 39,9 MB | 1,6 ms | 442/444 | 8 | 0 |
+| 04:16 | 36,2 % | 40,1 MB | 1,6 ms | 444/444 | 8 | 0 |
+| 04:18 | 37,3 % | 40,3 MB | 2,5 ms | 444/444 | 12 | 1 |
+| 04:20 | 37,6 % | 42,0 MB | 2,3 ms | 444/444 | 16 | 3 |
+| 04:23 | 37,5 % | 42,6 MB | 2,5 ms | 444/444 | 7 | **4** |
+
+Đọc bảng:
+
+- **Không còn treo**: độ trễ dashboard giữ 1,3–3,5 ms suốt 10 phút, CPU phẳng
+  ~37 %, RAM 43 MB (limit 750 MB) — trước đây 6 phút là treo cả máy.
+- **`z_in_zone` 6–16** thay vì 0–2: đúng như kỳ vọng khi hạ z xuống 1,5.
+- **4 attempt trong 10 phút** (0,4/phút) — máy đã thật sự đặt lệnh maker.
+- **0 fill**: bình thường với hai chân post-only, cả hai vế phải bị khớp. Chỉ số
+  cần đọc sau 20–30 attempt là `spot_maker_share`, `taker_leg_share`,
+  `leg_gap_ms`, `basis_capture` — guard đã có luật dừng nếu
+  `taker_leg_share > 50 %`.
+
+
 
 
