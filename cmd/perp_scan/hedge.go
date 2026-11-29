@@ -1118,6 +1118,19 @@ func enterPerpMakerSpotTaker(ctx context.Context, btc *binance.TradeClient, mc *
 		return nil, false
 	}
 
+	// Re-check the book at the exact moment we are about to cross it. The gate
+	// read it before the order; AKE still slipped 46 bp because the book moved
+	// in the meantime. If it is no longer cheap, unwind instead of chasing.
+	if g.MaxEntrySlipBP > 0 {
+		if nowSlip, e := spotSlipBP(ctx, mc, sym, g.Size.InexactFloat64(), 20); e != nil || nowSlip > g.MaxEntrySlipBP {
+			co, cerr := closeMarket(ctx, btc, sym, perpFill, si.QuantityPrecision)
+			cpx, cfee := orderFill(co, cerr, perp.Bid, perpFill)
+			st.recordAborted(sym, z, disloc, "perp", perpFill, pf, cpx, fee, cfee, "book_gone", o.OrderID)
+			st.logAttempt(att("unwind", fmt.Sprintf("sổ spot xấu (%.0fbp) — huỷ cặp", nowSlip), o.OrderID))
+			return nil, false
+		}
+	}
+
 	// Hedge now, at market: every second of delay was measured as tens of bp.
 	sf, spx, sfee, sid, herr := buySpot(ctx, mc, sym, spotQty, sm.lot, spot.Mid())
 	if herr != nil || sf.IsZero() {

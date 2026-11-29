@@ -60,7 +60,7 @@ GATE = {
 }
 MAX_ACTIVE = "8"
 COOLDOWN = "30s"
-SIZE = "10"
+SIZE = "5"
 PER_SYMBOL = "50"
 MINUTES = "480"
 
