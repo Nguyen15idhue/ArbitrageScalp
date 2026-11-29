@@ -186,6 +186,42 @@ func spotFee(ctx context.Context, mc *mexc.Client, sym, orderID string) decimal.
 	return decimal.Zero
 }
 
+// insideTick returns a post-only price one tick better than the touch, so the
+// order stands at the front of the queue instead of behind the whole level.
+//
+// Why this matters: measured 2026-11-29, 9 of 11 maker entries never filled in
+// the 5 s window while resting at the best ask. The order was last in line
+// behind the displayed size, so it only filled when a trade swept the entire
+// level. One tick inside the spread costs a fraction of a basis point and makes
+// any trade at the touch fill us first.
+func insideTick(touch, tick, opposite decimal.Decimal, buy bool) decimal.Decimal {
+	if tick.IsZero() {
+		return touch
+	}
+	if buy {
+		p := touch.Add(tick)
+		if p.LessThan(opposite) {
+			return p
+		}
+		return touch
+	}
+	p := touch.Sub(tick)
+	if p.GreaterThan(opposite) {
+		return p
+	}
+	return touch
+}
+
+// quoteTick infers the venue price step from the decimal scale of a quote. MEXC
+// publishes prices already rounded to the tick, so the last digit is the step.
+func quoteTick(px decimal.Decimal) decimal.Decimal {
+	e := px.Exponent()
+	if e >= 0 || e < -12 {
+		return decimal.Zero
+	}
+	return decimal.New(1, e)
+}
+
 // topUSDT is the notional standing at the best bid/ask, the amount that can be
 // filled without eating into the next price level. Read from the websocket
 // quote, so it costs nothing and reflects this second, not a snapshot from
@@ -347,7 +383,7 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 		}
 	}
 
-	perpPx := floorToTick(perp.Ask, tick)
+	perpPx := insideTick(floorToTick(perp.Ask, tick), tick, perp.Bid, false)
 	if perpPx.IsZero() {
 		return nil, false
 	}
@@ -355,7 +391,7 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 	if perpQty.Mul(perpPx).LessThan(minNotional) {
 		perpQty = ceilStep(minNotional.Div(perpPx), step)
 	}
-	spotPx := spot.Bid
+	spotPx := insideTick(spot.Bid, quoteTick(spot.Bid), spot.Ask, true)
 	spotQty := floorStep(perpQty, sm.lot)
 	if spotQty.IsZero() || spotPx.IsZero() {
 		return nil, false
@@ -368,10 +404,19 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 	ent := &pairEntry{perpPx: perpPx, spotPx: spotPx, basisEntry: signal.BasisBP(spot, perp)}
 	// The spot order goes first: if MEXC rejects it nothing is at risk yet.
 	sID := fmt.Sprintf("eb-%s-%d", sym, time.Now().UnixMilli())
-	sOrd, sErr := mc.PlaceOrder(ctx, mexc.OrderRequest{
-		Symbol: sym, Side: "BUY", Type: "LIMIT_MAKER", Quantity: spotQty.String(),
-		Price: spotPx.String(), NewClientOrderID: sID,
-	})
+	placeSpot := func(px decimal.Decimal, id string) (*mexc.Order, error) {
+		return mc.PlaceOrder(ctx, mexc.OrderRequest{
+			Symbol: sym, Side: "BUY", Type: "LIMIT_MAKER", Quantity: spotQty.String(),
+			Price: px.String(), NewClientOrderID: id,
+		})
+	}
+	sOrd, sErr := placeSpot(spotPx, sID)
+	if sErr != nil && !spotPx.Equal(spot.Bid) {
+		// The improved price was rejected (step not aligned): fall back to the
+		// plain touch rather than losing the attempt.
+		spotPx = spot.Bid
+		sOrd, sErr = placeSpot(spotPx, sID+"r")
+	}
 	if sErr != nil {
 		st.logAttempt(store.Attempt{RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z,
 			DislocBP: disloc, Result: "reject", Reason: "spot maker: " + sErr.Error()})
@@ -379,11 +424,20 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 	}
 	ent.spotIDs = append(ent.spotIDs, sOrd.OrderID)
 
-	pOrd, pErr := btc.PlaceOrder(ctx, binance.OrderRequest{
-		Symbol: sym, Side: "SELL", Type: "LIMIT", TimeInForce: "GTX",
-		Quantity: format(perpQty, si.QuantityPrecision), Price: format(perpPx, priceDec(si)),
-		NewClientOrderID: fmt.Sprintf("%s-%d", sym, time.Now().UnixMilli()),
-	})
+	placePerp := func(px decimal.Decimal) (*binance.TradeOrder, error) {
+		return btc.PlaceOrder(ctx, binance.OrderRequest{
+			Symbol: sym, Side: "SELL", Type: "LIMIT", TimeInForce: "GTX",
+			Quantity: format(perpQty, si.QuantityPrecision), Price: format(px, priceDec(si)),
+			NewClientOrderID: fmt.Sprintf("%s-%d", sym, time.Now().UnixMilli()),
+		})
+	}
+	pOrd, pErr := placePerp(perpPx)
+	if pErr != nil {
+		if plain := floorToTick(perp.Ask, tick); !plain.IsZero() && !plain.Equal(perpPx) {
+			perpPx = plain
+			pOrd, pErr = placePerp(perpPx)
+		}
+	}
 	if pErr != nil {
 		// The perp leg never existed: flatten whatever spot filled right away.
 		sf, _ := cancelSpot(ctx, mc, sym, sOrd.OrderID)
@@ -519,7 +573,8 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 			}
 			_ = closeO
 			st.logAttempt(store.Attempt{RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z,
-				DislocBP: disloc, Result: "unwind", OrderID: pOrd.OrderID})
+				DislocBP: disloc, Result: "unwind", OrderID: pOrd.OrderID,
+				Reason: fmt.Sprintf("perp filled, spot not; disloc %.1f < %.0f", nowDisloc, g.MinDislocBP)})
 			return nil, false
 		}
 	case actCompletePerp, actUnwindSpot:
@@ -555,13 +610,15 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 			ent.reason = "disloc_gone"
 			_, _, _, _, _ = sellSpotMarket(ctx, mc, sym, sFill, spNow.Bid)
 			st.logAttempt(store.Attempt{RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z,
-				DislocBP: disloc, Result: "unwind"})
+				DislocBP: disloc, Result: "unwind",
+				Reason: fmt.Sprintf("spot filled, perp not; disloc %.1f < %.0f", nowDisloc, g.MinDislocBP)})
 			return nil, false
 		}
 	default:
 		// Both orders were cancelled above and neither filled.
 		st.logAttempt(store.Attempt{RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z,
-			DislocBP: disloc, Result: "miss", OrderID: pOrd.OrderID})
+			DislocBP: disloc, Result: "miss", OrderID: pOrd.OrderID,
+			Reason: fmt.Sprintf("no fill trong %s + %s", g.EntryWait, g.RequoteWait)})
 		return nil, false
 	}
 

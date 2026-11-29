@@ -636,6 +636,44 @@ spread spot ≤ 40 bp · SNR 1,5 · trades ≥ 60/phút · cooldown 30 s`.
   `leg_gap_ms`, `basis_capture` — guard đã có luật dừng nếu
   `taker_leg_share > 50 %`.
 
+### 2026-11-29 04:45 — Sự cố 6: 11 attempt, 0 fill
+
+**Dữ liệu từ bảng `attempts`:**
+
+| Kết quả | Số lượng | Nghĩa |
+|---|---:|---|
+| `miss` | 9 | không chân nào khớp trong 5 s + 3 s re-quote |
+| `unwind` | 2 | một chân khớp, chân kia không, disloc đã mất → đóng lại |
+| `fill` | 0 | cả hai chân khớp |
+
+Tín hiệu là thật (EVAA d58,6 · NIGHT d76,5 · GRAM d31,6 · PORTAL d69,1 ·
+GUN d46,0 · FOLKS d39,8/55,2 · VTHO d60,6 · ROBO d44,1) nhưng lệnh không khớp.
+
+**Nguyên nhân: đứng cuối hàng đợi tại mức giá tốt nhất.** Lệnh được đặt đúng
+`ask` (bán perp) và `bid` (mua spot) — tại mức đó đã có $20–400 của người khác,
+lệnh $10 nằm sau cùng. Muốn khớp phải có người quét **hết** mức giá đó, hiếm
+trong 5 giây. Hai ca `unwind` xác nhận: chân chỉ khớp khi giá chạy xuyên qua
+mức, tức khi thị trường quét sạch hàng đợi. Xác suất cả hai chân cùng khớp là
+`p²` (mỗi chân 20 % ⇒ 4 %), nên 11 attempt ⇒ 0 fill là đương nhiên.
+
+**Cách sửa:** `insideTick()` — đặt lệnh **1 tick vào trong spread**, vẫn
+post-only:
+
+```
+bán perp : ask − 1 tick   (phải > bid)
+mua spot : bid + 1 tick   (phải < ask)
+```
+
+Vì là mức tốt nhất mới, mọi lệnh khớp tại mức đó khớp với ta trước. Giá phải
+trả ~1 tick/chân (0,5–1 bp) thay vì 5 bp taker. Nếu sàn từ chối mức giá đã cải
+thiện (bước giá lệch), tự đặt lại ở mức gốc — không mất attempt. Tick của spot
+suy ra từ số chữ số thập phân của quote MEXC (`quoteTick`).
+
+Đồng thời ghi lý do vào `attempts.reason` cho cả ba nhánh (`miss` kèm thời gian
+chờ, `unwind` kèm disloc lúc quyết định) để lần sau đọc được nguyên nhân thay vì
+đoán.
+
+
 
 
 
