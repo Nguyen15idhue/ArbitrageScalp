@@ -126,6 +126,25 @@ type pairEntry struct {
 	mode             string
 }
 
+// settleSpotOrder waits for a just-placed MEXC order to report its fill.
+// MEXC regularly answers a MARKET order with executedQty=0 and fills it a moment
+// later; treating that as a failure is what closed the perp while the spot leg
+// was bought anyway (MANTRA 4917 and FOLKS 8 were stranded this way).
+func settleSpotOrder(ctx context.Context, mc *mexc.Client, sym, id string, wait time.Duration) (decimal.Decimal, decimal.Decimal) {
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		f, px, st := spotState(ctx, mc, sym, id)
+		if f.IsPositive() {
+			return f, px
+		}
+		if strings.EqualFold(st, "CANCELED") || strings.EqualFold(st, "EXPIRED") {
+			return decimal.Zero, decimal.Zero
+		}
+		sleep(ctx, 200*time.Millisecond)
+	}
+	return decimal.Zero, decimal.Zero
+}
+
 // buySpot sends a market buy for exactly qty (already rounded to lot). Kept for
 // the taker fallback and for --spot-taker.
 func buySpot(ctx context.Context, mc *mexc.Client, sym string, qty decimal.Decimal, lot decimal.Decimal, mid decimal.Decimal) (filled decimal.Decimal, px decimal.Decimal, fee decimal.Decimal, orderID string, err error) {
@@ -142,6 +161,14 @@ func buySpot(ctx context.Context, mc *mexc.Client, sym string, qty decimal.Decim
 	}
 	filled = o.Executed()
 	px = o.AvgPrice()
+	if !filled.IsPositive() {
+		if f2, p2 := settleSpotOrder(ctx, mc, sym, o.OrderID, 2*time.Second); f2.IsPositive() {
+			filled = f2
+			if !p2.IsZero() {
+				px = p2
+			}
+		}
+	}
 	if px.IsZero() {
 		px = mid
 	}
@@ -677,8 +704,12 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 			ent.takerLegs = 1
 			f, px, fee, _, herr := buySpot(ctx, mc, sym, pFill, sm.lot, spNow.Mid())
 			if herr != nil || f.IsZero() {
-				// Cannot hedge: never leave a naked short.
+				// Cannot hedge: never leave a naked short, and never leave a
+				// spot long behind if the hedge landed after our timeout.
 				_, _ = closeMarket(ctx, btc, sym, pFill, si.QuantityPrecision)
+				if ff, _ := settleSpotOrder(ctx, mc, sym, sOrd.OrderID, time.Second); ff.IsPositive() {
+					unwindSpot(ctx, mc, st, sym, ff, spNow.Bid)
+				}
 				st.hedgeFail()
 				st.error(sym, "hedge fail: "+errText(herr))
 				st.logAttempt(att("reject", "hedge fail: spot market", pOrd.OrderID))
@@ -996,7 +1027,16 @@ func sellSpotMarket(ctx context.Context, mc *mexc.Client, sym string, qty, mid d
 	if err != nil {
 		return decimal.Zero, decimal.Zero, decimal.Zero, "", err
 	}
-	return o.Executed(), o.AvgPrice(), spotFee(ctx, mc, sym, o.OrderID), o.OrderID, nil
+	filled, px = o.Executed(), o.AvgPrice()
+	if !filled.IsPositive() {
+		if f2, p2 := settleSpotOrder(ctx, mc, sym, o.OrderID, 2*time.Second); f2.IsPositive() {
+			filled = f2
+			if !p2.IsZero() {
+				px = p2
+			}
+		}
+	}
+	return filled, px, spotFee(ctx, mc, sym, o.OrderID), o.OrderID, nil
 }
 
 func pFillIfZero(p decimal.Decimal, q, lot decimal.Decimal) decimal.Decimal {
@@ -1119,12 +1159,14 @@ func runHedgedPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 	}
 	// The exchange is the only source of truth: if the perp is still open, the
 	// pair is still hedged and must NOT be reported closed.
-	if !perpFlat(ctx, btc, sym) && closeOrder == nil {
+	flat, known := perpFlat(ctx, btc, sym)
+	if known && !flat && closeOrder == nil {
 		if o2, e2 := closeMarket(ctx, btc, sym, perpQty, si.QuantityPrecision); e2 == nil {
 			closeOrder = o2
 		}
+		flat, known = perpFlat(ctx, btc, sym)
 	}
-	if !perpFlat(ctx, btc, sym) {
+	if known && !flat {
 		// Keep the spot leg: selling it now would leave a naked short.
 		st.raiseAlert("warn", "không đóng được perp "+sym+" — vị thế vẫn mở, giữ nguyên hedge")
 		st.error(sym, "KHÔNG đóng được perp — vị thế vẫn mở")
@@ -1264,18 +1306,24 @@ func runHedgedPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 	return true
 }
 
-// perpFlat reports whether the perp position for sym is really zero.
-func perpFlat(ctx context.Context, btc *binance.TradeClient, sym string) bool {
-	ps, err := btc.PositionRisk(ctx, sym)
-	if err != nil {
-		return false
-	}
-	for _, p := range ps {
-		if v, _ := decimal.NewFromString(p.PositionAmt); !v.IsZero() {
-			return false
+// perpFlat reports whether the perp position for sym is really zero. The second
+// return is false when the venue could not be asked: an API error must never be
+// read as "still open" either, or a flat pair is kept as an open position
+// forever (that is how the web showed positions the exchange did not have).
+func perpFlat(ctx context.Context, btc *binance.TradeClient, sym string) (flat bool, known bool) {
+	for i := 0; i < 3; i++ {
+		ps, err := btc.PositionRisk(ctx, sym)
+		if err == nil {
+			for _, p := range ps {
+				if v, _ := decimal.NewFromString(p.PositionAmt); !v.IsZero() {
+					return false, true
+				}
+			}
+			return true, true
 		}
+		sleep(ctx, 200*time.Millisecond)
 	}
-	return true
+	return false, false
 }
 
 // closePerpMaker buys back with a post-only order at the bid, then falls back to

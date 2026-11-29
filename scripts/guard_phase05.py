@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import sqlite3
 import json
 import os
 import subprocess
@@ -48,7 +49,8 @@ PARAMS = ROOT / "data" / "signal_params.json"
 STOP_FILE = ROOT / "STOP"
 LOG = ROOT / "logs" / "guard.log"
 API = "http://127.0.0.1:8080/api/summary"
-ALERT_FILE = ROOT / "data" / "ALERT.json"
+ALERT_FILE = ROOT / "data" / "ALERT.json"  # legacy, khong dung nua
+DB_PATH = ROOT / "data" / "phase05.db"
 
 # Entry gate must match what the runner was started with.
 GATE = {
@@ -184,12 +186,14 @@ def mexc_sell_market(symbol: str, qty: float) -> None:
 
 
 def alert_write(level: str, msg: str, halt: bool = False) -> None:
-    """Ghi banner cho dashboard. Guard khong kill process cho loi phuc hoi duoc."""
-    data = {"level": level, "msg": msg, "ts_ms": int(time.time() * 1000), "halt": halt}
+    """Ghi banner vao SQLite. Guard khong kill process cho loi phuc hoi duoc."""
     try:
-        tmp = ALERT_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(ALERT_FILE)
+        con = sqlite3.connect(DB_PATH, timeout=5)
+        con.execute("PRAGMA busy_timeout=5000")
+        con.execute("INSERT INTO alerts(ts_ms, level, msg, halt) VALUES(?,?,?,?)",
+                    (int(time.time() * 1000), level, msg, 1 if halt else 0))
+        con.commit()
+        con.close()
     except Exception as exc:  # noqa: BLE001
         log(f"khong ghi duoc alert: {exc}")
     log(f"ALERT[{level}] {msg}")

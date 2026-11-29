@@ -190,6 +190,40 @@ CREATE TABLE IF NOT EXISTS legs (
   error       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_legs_pair ON legs(pair_id, seq);
+CREATE TABLE IF NOT EXISTS alerts (
+  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts_ms   INTEGER NOT NULL,
+  level   TEXT NOT NULL,
+  msg     TEXT NOT NULL,
+  halt    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts(ts_ms DESC);
+CREATE TABLE IF NOT EXISTS pending_unwinds (
+  sym      TEXT PRIMARY KEY,
+  qty      TEXT NOT NULL,
+  mid      TEXT NOT NULL,
+  since_ms INTEGER NOT NULL,
+  tries    INTEGER NOT NULL DEFAULT 0,
+  warned   INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS venue_positions (
+  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts_ms   INTEGER NOT NULL,
+  venue   TEXT NOT NULL,
+  symbol  TEXT NOT NULL,
+  amt     TEXT NOT NULL,
+  entry_px TEXT,
+  upnl    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_venue_pos_ts ON venue_positions(ts_ms DESC);
+CREATE TABLE IF NOT EXISTS spot_balances (
+  id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts_ms  INTEGER NOT NULL,
+  asset  TEXT NOT NULL,
+  free   TEXT NOT NULL,
+  locked TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_spot_bal_ts ON spot_balances(ts_ms DESC);
 `
 
 // migrations are applied after the schema so an existing database picks up new
@@ -384,6 +418,37 @@ func (s *Store) NoteCloseFailed(probeID, reason string) error {
 	return err
 }
 
+// RecentAttempts lists the latest entries with their outcome, so the dashboard
+// can show why nothing filled instead of an empty "fills" table.
+func (s *Store) RecentAttempts(limit int) ([]Attempt, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`SELECT run_id, coin, t_ms, COALESCE(z,0), COALESCE(disloc_bp,0),
+		COALESCE(latency_ms,0), result, COALESCE(order_id,0), COALESCE(reason,''),
+		COALESCE(mode,''), COALESCE(leg_first,''), COALESCE(taker_legs,0), COALESCE(px_used,''),
+		COALESCE(spot_px_used,''), COALESCE(improved,0), COALESCE(fallback,0)
+		FROM attempts ORDER BY t_ms DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Attempt
+	for rows.Next() {
+		var a Attempt
+		var improved, fallback int
+		if err := rows.Scan(&a.RunID, &a.Coin, &a.TMS, &a.Z, &a.DislocBP, &a.LatencyMS,
+			&a.Result, &a.OrderID, &a.Reason, &a.Mode, &a.LegFirst, &a.TakerLegs,
+			&a.PxUsed, &a.SpotUsed, &improved, &fallback); err != nil {
+			continue
+		}
+		a.Improved = improved == 1
+		a.Fallback = fallback == 1
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 // RecentClosed returns the latest closed round trips, newest first.
 func (s *Store) RecentClosed(limit int) ([]Position, error) {
 	if limit <= 0 {
@@ -513,6 +578,171 @@ func (s *Store) Waterfall(n int) (Waterfall, error) {
 		return w, err
 	}
 	return w, nil
+}
+
+// ---------- operational state (everything except the coin signal pipeline) ----------
+
+// Alert is one dashboard banner row.
+type Alert struct {
+	TSMS  int64
+	Level string
+	Msg   string
+	Halt  bool
+}
+
+// AddAlert stores a banner. An empty Msg means "clear".
+func (s *Store) AddAlert(level, msg string, halt bool) error {
+	h := 0
+	if halt {
+		h = 1
+	}
+	_, err := s.db.Exec(`INSERT INTO alerts(ts_ms, level, msg, halt) VALUES(?,?,?,?)`,
+		time.Now().UnixMilli(), level, msg, h)
+	return err
+}
+
+// LatestAlert returns the newest banner inside maxAge.
+func (s *Store) LatestAlert(maxAge time.Duration) (Alert, bool, error) {
+	var a Alert
+	var h int
+	err := s.db.QueryRow(`SELECT ts_ms, level, msg, halt FROM alerts ORDER BY ts_ms DESC, id DESC LIMIT 1`).
+		Scan(&a.TSMS, &a.Level, &a.Msg, &h)
+	if err != nil {
+		return a, false, err
+	}
+	a.Halt = h == 1
+	if a.Msg == "" || time.Since(time.UnixMilli(a.TSMS)) > maxAge {
+		return a, false, nil
+	}
+	return a, true, nil
+}
+
+// PendingUnwind is a spot long that still has to be sold.
+type PendingUnwind struct {
+	Sym    string
+	Qty    string
+	Mid    string
+	Since  int64
+	Tries  int
+	Warned bool
+}
+
+func (s *Store) SavePendingUnwind(p PendingUnwind) error {
+	tries := p.Tries
+	warned := 0
+	if p.Warned {
+		warned = 1
+	}
+	if p.Since == 0 {
+		p.Since = time.Now().UnixMilli()
+	}
+	_, err := s.db.Exec(`INSERT INTO pending_unwinds(sym, qty, mid, since_ms, tries, warned)
+		VALUES(?,?,?,?,?,?)
+		ON CONFLICT(sym) DO UPDATE SET qty=excluded.qty, mid=excluded.mid, tries=excluded.tries,
+		warned=excluded.warned`, p.Sym, p.Qty, p.Mid, p.Since, tries, warned)
+	return err
+}
+
+func (s *Store) ListPendingUnwinds() ([]PendingUnwind, error) {
+	rows, err := s.db.Query(`SELECT sym, qty, mid, since_ms, tries, warned FROM pending_unwinds`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PendingUnwind
+	for rows.Next() {
+		var p PendingUnwind
+		var warned int
+		if err := rows.Scan(&p.Sym, &p.Qty, &p.Mid, &p.Since, &p.Tries, &warned); err != nil {
+			continue
+		}
+		p.Warned = warned == 1
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeletePendingUnwind(sym string) error {
+	_, err := s.db.Exec(`DELETE FROM pending_unwinds WHERE sym=?`, sym)
+	return err
+}
+
+// VenuePosition is one row of the venue snapshot.
+type VenuePosition struct {
+	Venue  string
+	Symbol string
+	Amt    string
+	Entry  string
+	UPnL   string
+}
+
+// SpotBalance is one non-zero spot balance.
+type SpotBalance struct {
+	Asset string
+	Free  string
+}
+
+// SaveVenueSnapshot replaces the "latest" snapshot: the old rows are pruned so
+// the table stays small, and the newest ts is what the dashboard reads.
+func (s *Store) SaveVenueSnapshot(tsMS int64, positions []VenuePosition, balances []SpotBalance) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM venue_positions`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM spot_balances`); err != nil {
+		return err
+	}
+	for _, p := range positions {
+		if _, err := tx.Exec(`INSERT INTO venue_positions(ts_ms, venue, symbol, amt, entry_px, upnl)
+			VALUES(?,?,?,?,?,?)`, tsMS, p.Venue, p.Symbol, p.Amt, p.Entry, p.UPnL); err != nil {
+			return err
+		}
+	}
+	for _, b := range balances {
+		if _, err := tx.Exec(`INSERT INTO spot_balances(ts_ms, asset, free, locked)
+			VALUES(?,?,?,?)`, tsMS, b.Asset, b.Free, "0"); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// VenueSnapshot returns the last saved snapshot.
+func (s *Store) VenueSnapshot() (tsMS int64, positions []VenuePosition, balances []SpotBalance, err error) {
+	rows, err := s.db.Query(`SELECT ts_ms, venue, symbol, amt, COALESCE(entry_px,''), COALESCE(upnl,'')
+		FROM venue_positions ORDER BY id`)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	for rows.Next() {
+		var p VenuePosition
+		var ts int64
+		if err := rows.Scan(&ts, &p.Venue, &p.Symbol, &p.Amt, &p.Entry, &p.UPnL); err != nil {
+			continue
+		}
+		tsMS = ts
+		positions = append(positions, p)
+	}
+	rows.Close()
+	brows, err := s.db.Query(`SELECT ts_ms, asset, free FROM spot_balances ORDER BY id`)
+	if err != nil {
+		return tsMS, positions, nil, err
+	}
+	defer brows.Close()
+	for brows.Next() {
+		var b SpotBalance
+		var ts int64
+		if err := brows.Scan(&ts, &b.Asset, &b.Free); err != nil {
+			continue
+		}
+		tsMS = ts
+		balances = append(balances, b)
+	}
+	return tsMS, positions, balances, nil
 }
 
 // NowMS is a helper for callers that only need a timestamp.

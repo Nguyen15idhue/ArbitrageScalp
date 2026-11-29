@@ -65,6 +65,10 @@ input,select{background:var(--p);border:1px solid var(--l);color:var(--t);border
 <div class="alert" id="mismatch"></div>
 <div class="wrap"><table><thead><tr><th class="no">Sàn</th><th class="no">Coin</th><th class="no">Khối lượng</th><th class="no">Giá vào</th><th class="no">uPnL</th></tr></thead><tbody id="exch"><tr><td colspan="5" class="d" style="text-align:center">đang tải</td></tr></tbody></table></div>
 
+<h2>Attempts gần đây (kể cả lần không khớp)</h2>
+<div class="d" style="font-size:12px;margin:-2px 0 6px">Đây là lý do hệ không vào được lệnh: <code>miss</code> = không chân nào khớp, <code>unwind</code> = một chân khớp rồi phải đóng, <code>reject</code> = sàn từ chối.</div>
+<div class="wrap"><table><thead><tr><th class="no">Giờ</th><th class="no">Coin</th><th class="no">Disloc</th><th class="no">Mode</th><th class="no">Kết quả</th><th class="no">Chân</th><th class="no">Lý do</th></tr></thead><tbody id="atts"><tr><td colspan="7" class="d" style="text-align:center">đang tải</td></tr></tbody></table></div>
+
 <h2>Thác nước PnL (20 cặp gần nhất)</h2>
 <div class="wrap"><table><thead><tr><th class="no">Thành phần</th><th class="no">bp</th><th class="no">Giải thích</th></tr></thead><tbody id="wf"><tr><td colspan="3" class="d" style="text-align:center">chưa có cặp hedged</td></tr></tbody></table></div>
 <div class="err" id="err"></div>
@@ -188,6 +192,11 @@ async function tick(){
     $('mismatch').style.display='block';$('mismatch').className='alert warn';
     $('mismatch').textContent='LỆCH: web nghĩ đang mở ['+onlyInt.join(', ')+'] nhưng sàn không có; sàn có ['+onlyEx.join(', ')+'] mà web không biết.';
   }else{$('mismatch').style.display='none'}
+  const at=d.attempts_recent||[];
+  $('atts').innerHTML=at.map(a=>{
+    const cls=a.result==='filled'?'ok':(a.result==='reject'?'bad':'w');
+    return '<tr><td class="d">'+new Date(a.t_ms).toLocaleTimeString('vi-VN')+'</td><td>'+a.coin+'</td><td>'+fmt(a.disloc_bp,1)+'</td><td class="d">'+(a.mode||'—')+'</td><td class="'+cls+'">'+a.result+'</td><td class="d">'+(a.leg_first||'—')+(a.taker_legs?' · taker'+a.taker_legs:'')+'</td><td class="d" style="text-align:left">'+(a.reason||'—')+'</td></tr>'
+  }).join('')||'<tr><td colspan="7" class="d" style="text-align:center">chưa có attempt</td></tr>';
   renderFills(LAST.fills);
   renderSyms(g);
  }catch(e){$('err').textContent='Lỗi dashboard: '+e}

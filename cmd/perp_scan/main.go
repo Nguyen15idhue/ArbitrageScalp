@@ -220,19 +220,14 @@ type symState struct {
 	v  symStat
 }
 
-// raiseAlert sets the dashboard banner. Level "halt" also stops new entries.
+// Operational state lives in SQLite. The process keeps only a cached halt flag
+// so the hot path (every coin, every 50 ms) never touches the database.
 func (s *stats) raiseAlert(level, msg string) {
+	if s.db != nil {
+		_ = s.db.AddAlert(level, msg, level == "halt")
+	}
 	s.mu.Lock()
-	s.alert = alertState{Level: level, Msg: msg, TSMS: time.Now().UnixMilli(), Halt: level == "halt"}
 	s.halted = level == "halt"
-	s.mu.Unlock()
-}
-
-// clearAlert removes the banner and lifts a halt.
-func (s *stats) clearAlert() {
-	s.mu.Lock()
-	s.alert = alertState{}
-	s.halted = false
 	s.mu.Unlock()
 }
 
@@ -242,38 +237,15 @@ func (s *stats) isHalted() bool {
 	return s.halted
 }
 
+// addPendingUnwind persists a spot long that still has to be sold, so a restart
+// does not forget it.
 func (s *stats) addPendingUnwind(p pendingUnwind) {
-	s.mu.Lock()
-	for i := range s.pending {
-		if s.pending[i].Sym == p.Sym {
-			s.pending[i].Qty = p.Qty
-			s.mu.Unlock()
-			return
-		}
+	if s.db == nil {
+		return
 	}
-	p.Since = time.Now().UnixMilli()
-	s.pending = append(s.pending, p)
-	s.mu.Unlock()
-}
-
-func (s *stats) pendingUnwinds() []pendingUnwind {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]pendingUnwind, len(s.pending))
-	copy(out, s.pending)
-	return out
-}
-
-func (s *stats) clearPendingUnwind(sym string) {
-	s.mu.Lock()
-	out := s.pending[:0]
-	for _, p := range s.pending {
-		if p.Sym != sym {
-			out = append(out, p)
-		}
-	}
-	s.pending = out
-	s.mu.Unlock()
+	_ = s.db.SavePendingUnwind(store.PendingUnwind{
+		Sym: p.Sym, Qty: p.Qty.String(), Mid: p.Mid.String(), Since: time.Now().UnixMilli(),
+	})
 }
 
 func newStats(symbols []string, hub *live.Hub, gate gateCfg) *stats {
@@ -442,11 +414,31 @@ func (s *stats) snapshot() map[string]any {
 	fl := append([]fillRow(nil), s.fills...)
 	life := s.lifetime
 	rest := s.mexcRest
-	alert := s.alert
 	halted := s.halted
-	exch := s.exch
-	spotHold := s.spot
 	s.mu.RUnlock()
+
+	// Alert, venue positions and spot balances are read from SQLite: the
+	// dashboard must never show a RAM flag that the venues do not confirm.
+	alert := map[string]any{}
+	exch := map[string]any{"positions": []any{}, "ts_ms": int64(0)}
+	spotHold := map[string]string{}
+	if s.db != nil {
+		if a, ok, err := s.db.LatestAlert(30 * time.Minute); err == nil && ok {
+			alert = map[string]any{"level": a.Level, "msg": a.Msg, "ts_ms": a.TSMS, "halt": a.Halt}
+		}
+		if ts, ps, bs, err := s.db.VenueSnapshot(); err == nil {
+			list := make([]map[string]string, 0, len(ps))
+			for _, p := range ps {
+				list = append(list, map[string]string{
+					"symbol": p.Symbol, "amt": p.Amt, "entry": p.Entry, "upnl": p.UPnL,
+				})
+			}
+			exch = map[string]any{"positions": list, "ts_ms": ts}
+			for _, b := range bs {
+				spotHold[b.Asset] = b.Free
+			}
+		}
+	}
 
 	var sum10, sum60, sumNet float64
 	for _, f := range fl {
@@ -479,14 +471,15 @@ func (s *stats) snapshot() map[string]any {
 				"min_disloc_to_spread": s.gate.MinDislocToSpread,
 			},
 		},
-		"alert":     alert,
-		"halted":    halted,
-		"exchange":  exch,
-		"spot_hold": spotHold,
-		"feed":      s.hub.Health(time.Now().UnixMilli()),
-		"mexc_rest": rest,
-		"positions": openPositions(syms),
-		"fills":     fl,
+		"alert":           alert,
+		"halted":          halted,
+		"exchange":        exch,
+		"spot_hold":       spotHold,
+		"feed":            s.hub.Health(time.Now().UnixMilli()),
+		"mexc_rest":       rest,
+		"positions":       openPositions(syms),
+		"attempts_recent": s.recentAttempts(20),
+		"fills":           fl,
 	}
 }
 
@@ -830,7 +823,7 @@ func main() {
 	}
 	sem := make(chan struct{}, *maxActive)
 	go healthLoop(ctx, mcRest, st, *healthEvery)
-	go alertLoop(ctx, filepath.Join(cfg.DataDir, "ALERT.json"), st)
+	go alertLoop(ctx, st)
 	go positionsLoop(ctx, btc, mcRest, st)
 	go unwindLoop(ctx, mcRest, st)
 
@@ -1468,6 +1461,18 @@ func (s *stats) fillsCount() int {
 }
 
 // waterfall returns the PnL attribution over the last hedged pairs.
+// recentAttempts is the raw entry log, failures included.
+func (s *stats) recentAttempts(n int) []store.Attempt {
+	if s.db == nil {
+		return nil
+	}
+	out, err := s.db.RecentAttempts(n)
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
 func (s *stats) waterfall() store.Waterfall {
 	if s.db == nil {
 		return store.Waterfall{}
@@ -1525,54 +1530,85 @@ func healthLoop(ctx context.Context, mc *mexc.Client, st *stats, every time.Dura
 // alertLoop surfaces the guard's banner file on the dashboard. The guard never
 // kills the process for a recoverable problem; it writes here and the runner
 // shows it, so the web keeps working while a human looks.
-// positionsLoop polls the venues for what they really hold. This is the view
-// the dashboard must trust: an in-memory flag said "open" for 8 minutes while
-// both exchanges were flat, and the other way round.
+// positionsLoop polls the venues for what they really hold and writes the
+// snapshot to SQLite. The dashboard reads that table, never a RAM flag: a RAM
+// flag once said "open" for minutes while both venues were flat.
 func positionsLoop(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, st *stats) {
 	lastSpot := int64(0)
+	missing := map[string]int{}
+	var balances []store.SpotBalance
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(5 * time.Second):
 		}
-		bp := BinancePositions{TSMS: time.Now().UnixMilli()}
-		if ps, err := btc.PositionRisk(ctx, ""); err != nil {
-			bp.Err = err.Error()
-		} else {
+		nowMS := time.Now().UnixMilli()
+		var positions []store.VenuePosition
+		held := map[string]bool{}
+		if ps, err := btc.PositionRisk(ctx, ""); err == nil {
 			for _, p := range ps {
 				v, _ := decimal.NewFromString(p.PositionAmt)
 				if v.IsZero() {
 					continue
 				}
-				bp.Positions = append(bp.Positions, exchPos{
-					Symbol: p.Symbol, Amt: p.PositionAmt, Entry: p.EntryPrice, UPnL: p.UnrealizedPnL,
+				held[p.Symbol] = true
+				positions = append(positions, store.VenuePosition{
+					Venue: "binance", Symbol: p.Symbol, Amt: p.PositionAmt,
+					Entry: p.EntryPrice, UPnL: p.UnrealizedPnL,
 				})
 			}
+		} else {
+			// Do not reconcile on a failed query.
+			held = nil
 		}
-		st.mu.Lock()
-		st.exch = bp
-		st.mu.Unlock()
 
 		if time.Since(time.UnixMilli(lastSpot)) > 60*time.Second {
-			lastSpot = time.Now().UnixMilli()
+			lastSpot = nowMS
 			if acc, err := mc.Account(ctx); err == nil {
-				hold := map[string]decimal.Decimal{}
+				balances = balances[:0]
 				for _, b := range acc.Balances {
 					v, _ := decimal.NewFromString(b.Free)
 					if v.IsPositive() && b.Asset != "USDT" {
-						hold[b.Asset] = v
+						balances = append(balances, store.SpotBalance{Asset: b.Asset, Free: b.Free})
 					}
 				}
-				st.mu.Lock()
-				st.spot = hold
-				st.mu.Unlock()
+			}
+		}
+
+		if st.db != nil {
+			_ = st.db.SaveVenueSnapshot(nowMS, positions, balances)
+		}
+
+		// Reconcile: a coin the runner thinks it holds but the venue has not
+		// seen for 3 polls was closed elsewhere. Only after a minute of life, so
+		// a fresh entry is never cut.
+		if held != nil {
+			for sym, st2 := range st.syms {
+				st2.mu.Lock()
+				active, entryMS := st2.v.Active, st2.v.EntryMS
+				st2.mu.Unlock()
+				if !active || nowMS-entryMS < 60_000 {
+					missing[sym] = 0
+					continue
+				}
+				if held[sym] {
+					missing[sym] = 0
+					continue
+				}
+				missing[sym]++
+				if missing[sym] >= 3 {
+					st.activeOff(sym)
+					st.raiseAlert("warn", "vị thế "+sym+" không còn trên sàn — đã đồng bộ lại")
+					missing[sym] = 0
+				}
 			}
 		}
 	}
 }
 
-func alertLoop(ctx context.Context, path string, st *stats) {
+// alertLoop mirrors the newest banner row into the cached halt flag.
+func alertLoop(ctx context.Context, st *stats) {
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
 	for {
@@ -1581,34 +1617,21 @@ func alertLoop(ctx context.Context, path string, st *stats) {
 			return
 		case <-t.C:
 		}
-		b, err := os.ReadFile(path)
+		if st.db == nil {
+			continue
+		}
+		a, ok, err := st.db.LatestAlert(30 * time.Minute)
 		if err != nil {
 			continue
 		}
-		var a alertState
-		if json.Unmarshal(b, &a) != nil || a.TSMS == 0 {
-			continue
-		}
-		if time.Now().UnixMilli()-a.TSMS > 30*60*1000 {
-			continue
-		}
-		st.mu.RLock()
-		cur := st.alert
-		st.mu.RUnlock()
-		if a.Msg == "" {
-			st.clearAlert()
-			continue
-		}
-		if cur.TSMS == a.TSMS && cur.Msg == a.Msg {
-			continue
-		}
-		st.raiseAlert(a.Level, a.Msg)
+		st.mu.Lock()
+		st.halted = ok && a.Halt
+		st.mu.Unlock()
 	}
 }
 
-// unwindLoop retries every spot long that could not be sold at entry time. A
-// failed unwind used to be swallowed, which left 145.8 OP unhedged and then
-// tripped the guard into stopping the whole system.
+// unwindLoop retries every spot long that could not be sold at entry time. The
+// queue lives in SQLite, so a restart keeps retrying.
 func unwindLoop(ctx context.Context, mc *mexc.Client, st *stats) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
@@ -1618,27 +1641,35 @@ func unwindLoop(ctx context.Context, mc *mexc.Client, st *stats) {
 			return
 		case <-t.C:
 		}
-		for _, p := range st.pendingUnwinds() {
-			f, _, _, _, err := sellSpotMarket(ctx, mc, p.Sym, p.Qty, p.Mid)
-			if err == nil && f.GreaterThanOrEqual(p.Qty.Mul(decimal.NewFromFloat(0.98))) {
-				st.clearPendingUnwind(p.Sym)
+		if st.db == nil {
+			continue
+		}
+		list, err := st.db.ListPendingUnwinds()
+		if err != nil {
+			continue
+		}
+		for _, p := range list {
+			qty, e1 := decimal.NewFromString(p.Qty)
+			mid, e2 := decimal.NewFromString(p.Mid)
+			if e1 != nil || e2 != nil {
+				_ = st.db.DeletePendingUnwind(p.Sym)
+				continue
+			}
+			f, _, _, _, serr := sellSpotMarket(ctx, mc, p.Sym, qty, mid)
+			if serr == nil && f.GreaterThanOrEqual(qty.Mul(decimal.NewFromFloat(0.98))) {
+				_ = st.db.DeletePendingUnwind(p.Sym)
 				st.raiseAlert("info", "đã bán xong spot "+p.Sym)
 				continue
 			}
-			sleep(ctx, 200*time.Millisecond)
-			st.mu.Lock()
-			for i := range st.pending {
-				if st.pending[i].Sym != p.Sym {
-					continue
-				}
-				st.pending[i].Tries++
-				if !st.pending[i].Warned && time.Now().UnixMilli()-st.pending[i].Since > 60_000 {
-					st.pending[i].Warned = true
-					st.alert = alertState{Level: "warn", TSMS: time.Now().UnixMilli(),
-						Msg: "chưa bán được spot " + p.Sym + " — vẫn thử lại mỗi 5s"}
-				}
+			p.Tries++
+			if !p.Warned && time.Now().UnixMilli()-p.Since > 60_000 {
+				p.Warned = true
+				st.raiseAlert("warn", "chưa bán được spot "+p.Sym+" — vẫn thử lại mỗi 5s")
 			}
-			st.mu.Unlock()
+			_ = st.db.SavePendingUnwind(store.PendingUnwind{
+				Sym: p.Sym, Qty: p.Qty, Mid: p.Mid, Since: p.Since, Tries: p.Tries, Warned: p.Warned,
+			})
+			sleep(ctx, 200*time.Millisecond)
 		}
 	}
 }

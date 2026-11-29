@@ -323,7 +323,10 @@ type PositionRisk struct {
 }
 
 func (c *TradeClient) PositionRisk(ctx context.Context, symbol string) ([]PositionRisk, error) {
-	q := url.Values{"symbol": {symbol}}
+	q := url.Values{}
+	if symbol != "" {
+		q.Set("symbol", symbol)
+	}
 	var out []PositionRisk
 	err := c.do(ctx, http.MethodGet, "/fapi/v2/positionRisk", q, true, &out)
 	return out, err
