@@ -825,6 +825,7 @@ func main() {
 	go healthLoop(ctx, mcRest, st, *healthEvery)
 	go alertLoop(ctx, st)
 	go positionsLoop(ctx, btc, mcRest, st)
+	go st.reconcile(ctx, btc)
 	go unwindLoop(ctx, mcRest, st)
 
 	go serveDashboard(ctx, *listen, st)
@@ -1530,6 +1531,37 @@ func healthLoop(ctx context.Context, mc *mexc.Client, st *stats, every time.Dura
 // alertLoop surfaces the guard's banner file on the dashboard. The guard never
 // kills the process for a recoverable problem; it writes here and the runner
 // shows it, so the web keeps working while a human looks.
+// reconcile runs once at startup: the venue is the truth, so any DB row it
+// does not confirm is closed as reconciled instead of lingering as a ghost.
+func (s *stats) reconcile(ctx context.Context, btc *binance.TradeClient) {
+	if s.db == nil {
+		return
+	}
+	rows, err := s.db.OpenPositions()
+	if err != nil || len(rows) == 0 {
+		return
+	}
+	held := map[string]bool{}
+	if ps, perr := btc.PositionRisk(ctx, ""); perr == nil {
+		for _, p := range ps {
+			if v, _ := decimal.NewFromString(p.PositionAmt); !v.IsZero() {
+				held[p.Symbol] = true
+			}
+		}
+	} else {
+		return
+	}
+	for _, p := range rows {
+		if held[p.Coin] {
+			s.activeOn(p.Coin, decimal.Zero, p.TOpenMS, p.DislocBP, p.OrderID)
+			continue
+		}
+		_ = s.db.CloseMissing(p.ProbeID, "reconciled_flat")
+		s.activeOff(p.Coin)
+		s.raiseAlert("info", "đối soát: "+p.Coin+" không còn trên sàn — đã đóng trong DB")
+	}
+}
+
 // positionsLoop polls the venues for what they really hold and writes the
 // snapshot to SQLite. The dashboard reads that table, never a RAM flag: a RAM
 // flag once said "open" for minutes while both venues were flat.
@@ -1563,7 +1595,7 @@ func positionsLoop(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 			held = nil
 		}
 
-		if time.Since(time.UnixMilli(lastSpot)) > 60*time.Second {
+		if time.Since(time.UnixMilli(lastSpot)) > 20*time.Second {
 			lastSpot = nowMS
 			if acc, err := mc.Account(ctx); err == nil {
 				balances = balances[:0]

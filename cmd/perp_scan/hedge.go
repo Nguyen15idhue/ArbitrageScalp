@@ -258,18 +258,28 @@ func sellSpotExit(ctx context.Context, mc *mexc.Client, sym string, qty, lot, as
 	return filled, px, fee, orderIDs, nil
 }
 
-// spotFee reads the commission actually charged for one MEXC order.
+// spotFee reads the commission actually charged for one MEXC order and values
+// it in USDT. MEXC often charges in the base asset (or MX), so summing the raw
+// commission mixed units and inflated the reported fee by an order of magnitude.
 func spotFee(ctx context.Context, mc *mexc.Client, sym, orderID string) decimal.Decimal {
+	base := strings.TrimSuffix(sym, "USDT")
 	for i := 0; i < 3; i++ {
 		trades, err := mc.MyTrades(ctx, sym, orderID, 20)
 		if err == nil && len(trades) > 0 {
 			fee := decimal.Zero
 			for _, t := range trades {
-				fee = fee.Add(t.Commission)
+				switch {
+				case strings.EqualFold(t.CommissionAsset, "USDT"):
+					fee = fee.Add(t.Commission)
+				case strings.EqualFold(t.CommissionAsset, base):
+					fee = fee.Add(t.Commission.Mul(t.Price))
+				default:
+					// MX/BNB discount token: value it at a conservative 0.1 % of
+					// the traded notional instead of guessing a price.
+					fee = fee.Add(t.QuoteQty.Mul(decimal.NewFromFloat(0.001)))
+				}
 			}
-			if fee.IsPositive() {
-				return fee
-			}
+			return fee
 		}
 		sleep(ctx, 150*time.Millisecond)
 	}
@@ -311,6 +321,9 @@ func quoteTick(px decimal.Decimal) decimal.Decimal {
 	}
 	return decimal.New(1, e)
 }
+
+// perpSpreadBP is the perp spread in bp for the round-trip estimate.
+func perpSpreadBP(spot, perp live.Quote) float64 { return perp.SpreadBP() }
 
 // topUSDT is the notional standing at the best bid/ask, the amount that can be
 // filled without eating into the next price level. Read from the websocket
@@ -487,6 +500,14 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 			st.skip(sym, fmt.Sprintf("depth slip %.1fbp > %.0f", bp, g.MaxEntrySlipBP))
 			return nil, false
 		}
+		// Round trip: we cross this book on the way out as well, and pay fees on
+		// both legs. A dislocation smaller than that is a guaranteed loss, which
+		// is exactly what the first 8 pairs showed.
+		need := 2*bp + 2*perpSpreadBP(spot, perp) + 15
+		if disloc < need {
+			st.skip(sym, fmt.Sprintf("chi phí vòng %.0fbp > disloc %.0fbp", need, disloc))
+			return nil, false
+		}
 	}
 
 	perpTouch := floorToTick(perp.Ask, tick)
@@ -494,14 +515,10 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 	if perpPx.IsZero() {
 		return nil, false
 	}
-	perpQty := ceilStep(g.Size.Div(perpPx), step)
-	if perpQty.Mul(perpPx).LessThan(minNotional) {
-		perpQty = ceilStep(minNotional.Div(perpPx), step)
-	}
 	spotTouch := spot.Bid
 	spotPx := insideTick(spotTouch, quoteTick(spotTouch), spot.Ask, true)
-	spotQty := floorStep(perpQty, sm.lot)
-	if spotQty.IsZero() || spotPx.IsZero() {
+	perpQty, spotQty, okQty := pairQty(g.Size, perpPx, step, sm.lot, minNotional)
+	if !okQty || spotPx.IsZero() {
 		return nil, false
 	}
 	if spotQty.Mul(spotPx).LessThan(decimal.NewFromInt(1)) {
@@ -569,7 +586,7 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 		// The perp leg never existed: flatten whatever spot filled right away.
 		sf, _ := cancelSpot(ctx, mc, sym, sOrd.OrderID)
 		if sf.IsPositive() {
-			unwindSpot(ctx, mc, st, sym, sf, spot.Mid())
+			_, _, _ = unwindSpot(ctx, mc, st, sym, sf, spot.Mid())
 		}
 		st.error(sym, pErr.Error())
 		st.logAttempt(att("reject", "perp: "+pErr.Error(), 0))
@@ -617,23 +634,9 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 			if f, px := cancelSpot(ctx, mc, sym, sOrd.OrderID); f.IsPositive() {
 				sFill, sPx, tS = f, px, time.Now().UnixMilli()
 			}
-			if !sFill.IsPositive() {
-				if sp2, _, e := sig.Snapshot(time.Now().UnixMilli()); e == nil && !sp2.Bid.IsZero() {
-					o2, e2 := mc.PlaceOrder(ctx, mexc.OrderRequest{
-						Symbol: sym, Side: "BUY", Type: "LIMIT_MAKER", Quantity: spotQty.String(),
-						Price: sp2.Bid.String(), NewClientOrderID: fmt.Sprintf("er-%s-%d", sym, time.Now().UnixMilli()),
-					})
-					if e2 == nil {
-						ent.spotIDs = append(ent.spotIDs, o2.OrderID)
-						f, px, ts := waitSpotFill(ctx, mc, sym, o2.OrderID, g.RequoteWait)
-						if f.IsPositive() {
-							sFill, sPx, tS = f, px, ts
-						} else {
-							_, _ = cancelSpot(ctx, mc, sym, o2.OrderID)
-						}
-					}
-				}
-			}
+			// No re-quote: measured spot entry slippage was 26-64 bp because the
+			// hedge waited 3-8 s after the perp filled. Completing at market right
+			// away costs ~5 bp plus half a spread, far less than the drift.
 		} else {
 			co, cerr := btc.CancelOrder(ctx, sym, pOrd.OrderID)
 			if cerr == nil && co != nil && co.Executed().IsPositive() {
@@ -706,10 +709,13 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 			if herr != nil || f.IsZero() {
 				// Cannot hedge: never leave a naked short, and never leave a
 				// spot long behind if the hedge landed after our timeout.
-				_, _ = closeMarket(ctx, btc, sym, pFill, si.QuantityPrecision)
+				co, cerr := closeMarket(ctx, btc, sym, pFill, si.QuantityPrecision)
+				cpx, cfee := orderFill(co, cerr, ppNow.Bid, pFill)
 				if ff, _ := settleSpotOrder(ctx, mc, sym, sOrd.OrderID, time.Second); ff.IsPositive() {
-					unwindSpot(ctx, mc, st, sym, ff, spNow.Bid)
+					_, _, _ = unwindSpot(ctx, mc, st, sym, ff, spNow.Bid)
 				}
+				st.recordAborted(sym, z, disloc, "perp", pFill, pPx, cpx, ent.perpFee, cfee,
+					"hedge_fail", pOrd.OrderID)
 				st.hedgeFail()
 				st.error(sym, "hedge fail: "+errText(herr))
 				st.logAttempt(att("reject", "hedge fail: spot market", pOrd.OrderID))
@@ -720,10 +726,9 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 		} else {
 			ent.reason = "disloc_gone"
 			closeO, cerr := closeMarket(ctx, btc, sym, pFill, si.QuantityPrecision)
-			if cerr != nil {
-				_, _ = closeMarket(ctx, btc, sym, pFill, si.QuantityPrecision)
-			}
-			_ = closeO
+			cpx, cfee := orderFill(closeO, cerr, ppNow.Bid, pFill)
+			st.recordAborted(sym, z, disloc, "perp", pFill, pPx, cpx, ent.perpFee, cfee,
+				"unwind", pOrd.OrderID)
 			st.logAttempt(att("unwind",
 				fmt.Sprintf("perp filled, spot not; disloc %.1f < %.0f", nowDisloc, g.MinDislocBP),
 				pOrd.OrderID))
@@ -739,7 +744,7 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 				NewClientOrderID: fmt.Sprintf("eph-%s-%d", sym, time.Now().UnixMilli()),
 			})
 			if oerr != nil {
-				unwindSpot(ctx, mc, st, sym, sFill, spNow.Bid)
+				_, _, _ = unwindSpot(ctx, mc, st, sym, sFill, spNow.Bid)
 				st.hedgeFail()
 				st.logAttempt(att("reject", "hedge fail: perp market: "+oerr.Error(), 0))
 				return nil, false
@@ -747,7 +752,7 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 			_ = px
 			f := waitFill(ctx, btc, sym, o.OrderID, 2*time.Second)
 			if f == nil || !f.Executed().IsPositive() {
-				unwindSpot(ctx, mc, st, sym, sFill, spNow.Bid)
+				_, _, _ = unwindSpot(ctx, mc, st, sym, sFill, spNow.Bid)
 				st.hedgeFail()
 				return nil, false
 			}
@@ -759,9 +764,12 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 			tP = time.Now().UnixMilli()
 		} else {
 			ent.reason = "disloc_gone"
-			if !unwindSpot(ctx, mc, st, sym, sFill, spNow.Bid) {
+			okU, upx, ufee := unwindSpot(ctx, mc, st, sym, sFill, spNow.Bid)
+			if !okU {
 				ent.reason = "unwind_failed"
 			}
+			st.recordAborted(sym, z, disloc, "spot", sFill, sPx, upx, ent.spotFee, ufee,
+				"unwind", 0)
 			st.logAttempt(att("unwind",
 				fmt.Sprintf("spot filled, perp not; disloc %.1f < %.0f", nowDisloc, g.MinDislocBP), 0))
 			return nil, false
@@ -809,15 +817,8 @@ func enterTakerPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clie
 		}
 	}
 
-	perpQty := floorStep(g.Size.Div(perp.Bid), step)
-	if perpQty.IsZero() {
-		return nil, false
-	}
-	if perpQty.Mul(perp.Bid).LessThan(minNotional) {
-		perpQty = ceilStep(minNotional.Div(perp.Bid), step)
-	}
-	spotQty := floorStep(perpQty, sm.lot)
-	if spotQty.IsZero() {
+	perpQty, spotQty, okQty := pairQty(g.Size, perp.Bid, step, sm.lot, minNotional)
+	if !okQty {
 		return nil, false
 	}
 
@@ -850,13 +851,13 @@ func enterTakerPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clie
 		NewClientOrderID: fmt.Sprintf("tp-%s-%d", sym, time.Now().UnixMilli()),
 	})
 	if perr != nil {
-		unwindSpot(ctx, mc, st, sym, sf, spot.Bid)
+		_, _, _ = unwindSpot(ctx, mc, st, sym, sf, spot.Bid)
 		st.logAttempt(baseAtt("reject", "taker perp: "+perr.Error()))
 		return nil, false
 	}
 	f := waitFill(ctx, btc, sym, o.OrderID, 2*time.Second)
 	if f == nil || !f.Executed().IsPositive() {
-		unwindSpot(ctx, mc, st, sym, sf, spot.Bid)
+		_, _, _ = unwindSpot(ctx, mc, st, sym, sf, spot.Bid)
 		st.logAttempt(baseAtt("reject", "taker perp không khớp trong 2s"))
 		return nil, false
 	}
@@ -1000,19 +1001,79 @@ func waitSpotFill(ctx context.Context, mc *mexc.Client, sym, id string, wait tim
 // unwindSpot sells a spot long that must never be left open. Three tries, then
 // it goes on the pending list and the janitor keeps retrying every 5 s: a failed
 // unwind is never swallowed again (it left 145.8 OP unhedged on 2026-11-29).
-func unwindSpot(ctx context.Context, mc *mexc.Client, st *stats, sym string, qty, mid decimal.Decimal) bool {
+func unwindSpot(ctx context.Context, mc *mexc.Client, st *stats, sym string, qty, mid decimal.Decimal) (bool, decimal.Decimal, decimal.Decimal) {
 	need := qty.Mul(decimal.NewFromFloat(0.98))
 	for i := 1; i <= 3; i++ {
-		f, _, _, _, err := sellSpotMarket(ctx, mc, sym, qty, mid)
+		f, px, fee, _, err := sellSpotMarket(ctx, mc, sym, qty, mid)
 		if err == nil && f.GreaterThanOrEqual(need) {
-			return true
+			return true, px, fee
 		}
 		st.error(sym, fmt.Sprintf("unwind spot lần %d: %v", i, err))
 		sleep(ctx, 300*time.Millisecond)
 	}
 	st.addPendingUnwind(pendingUnwind{Sym: sym, Qty: qty, Mid: mid})
 	st.raiseAlert("warn", "không bán được spot "+sym+" — đã xếp hàng thử lại mỗi 5s")
-	return false
+	return false, decimal.Zero, decimal.Zero
+}
+
+// orderFill turns a close order into a price and a fee, falling back to the
+// snapshot price when the venue left avgPrice empty.
+func orderFill(o *binance.TradeOrder, err error, fallbackPx, qty decimal.Decimal) (decimal.Decimal, decimal.Decimal) {
+	if err != nil || o == nil {
+		return fallbackPx, decimal.Zero
+	}
+	px, _ := decimal.NewFromString(o.AvgPrice)
+	if px.IsZero() {
+		px, _ = decimal.NewFromString(o.Price)
+	}
+	if px.IsZero() {
+		px = fallbackPx
+	}
+	return px, px.Mul(qty).Mul(decimal.NewFromFloat(perpTakerFee)).Div(decimal.NewFromInt(10000))
+}
+
+// recordAborted writes a one-legged entry that had to be closed. Without this
+// the trade existed on the exchange but nowhere in the database: the dashboard
+// showed a position for a few seconds and then it vanished with no fill.
+func (s *stats) recordAborted(sym string, z, disloc float64, leg string,
+	qty, entryPx, exitPx, feeEntry, feeExit decimal.Decimal, reason string, orderID int64) {
+
+	if s.db == nil || qty.IsZero() || entryPx.IsZero() || exitPx.IsZero() {
+		return
+	}
+	gross := exitPx.Sub(entryPx).Div(entryPx).Mul(decimal.NewFromInt(10000)).InexactFloat64()
+	if leg == "perp" {
+		gross = -gross // short
+	}
+	notional := entryPx.Mul(qty)
+	feeBP := 0.0
+	if n := notional.InexactFloat64(); n > 0 {
+		feeBP = feeEntry.Add(feeExit).InexactFloat64() / n * 10000
+	}
+	netBP := gross - feeBP
+	netUSDT := notional.Mul(decimal.NewFromFloat(netBP)).Div(decimal.NewFromInt(10000))
+	now := time.Now().UnixMilli()
+	probeID := fmt.Sprintf("%s-ab-%s-%d", runIDOf(s), sym, now)
+	pos := store.Position{
+		ProbeID: probeID, RunID: runIDOf(s), Coin: sym, TOpenMS: now,
+		POpen: entryPx.String(), Qty: qty.String(), Notional: notional.String(),
+		Z: z, DislocBP: disloc, OrderID: orderID, FeeEntry: feeEntry.String(),
+		Hedged: false, Maker: false,
+	}
+	s.openPosition(pos)
+	pos.TCloseMS = now
+	pos.PClose = exitPx.String()
+	pos.FeeExit = feeExit.String()
+	pos.NetBP = netBP
+	pos.NetUSDT = netUSDT.String()
+	pos.ExitReason = reason
+	pos.HoldMS = 0
+	s.closePosition(pos)
+	s.fill(sym, fillRow{
+		Time: now, Symbol: sym, Z: z, DislocBP: disloc, PFill: entryPx.String(),
+		Qty: qty.String(), NetBP: netBP, NetUSDT: netUSDT.String(),
+		Fee: feeEntry.Add(feeExit).String(), ExitReason: reason, OrderID: orderID,
+	})
 }
 
 // sellSpotMarket flattens a spot long immediately (taker).
@@ -1361,6 +1422,27 @@ func closePerpMaker(ctx context.Context, btc *binance.TradeClient, sym string, q
 		return closeMarket(ctx, btc, sym, rest, prec)
 	}
 	return nil, nil
+}
+
+// pairQty sizes both legs on the coarser of the two steps, so the hedge is
+// exactly 1:1. Sizing from the perp step alone produced 1.6 INJ short against
+// 1 INJ spot whenever the MEXC lot was a whole coin: a 37 % naked leg.
+func pairQty(size, refPx, perpStep, spotLot, minNotional decimal.Decimal) (perp, spot decimal.Decimal, ok bool) {
+	unit := perpStep
+	if spotLot.GreaterThan(unit) {
+		unit = spotLot
+	}
+	if unit.IsZero() || refPx.IsZero() {
+		return decimal.Zero, decimal.Zero, false
+	}
+	q := floorStep(size.Div(refPx), unit)
+	if q.Mul(refPx).LessThan(minNotional) {
+		q = ceilStep(minNotional.Div(refPx), unit)
+	}
+	if q.IsZero() {
+		return decimal.Zero, decimal.Zero, false
+	}
+	return q, q, true
 }
 
 // floorStep rounds down to the step, never up: over-buying spot would leave an

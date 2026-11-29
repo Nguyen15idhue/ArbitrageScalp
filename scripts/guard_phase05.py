@@ -306,7 +306,7 @@ def restart() -> None:
            "--min-net-taker", "12", "--min-net-maker", "5",
            "--min-top-mult", "1.5", "--max-entry-slip-bp", "5",
            "--entry-wait", "5s", "--requote-wait", "3s", "--leg-timeout", "8s",
-           "--eval-interval-ms", "50",
+           "--eval-interval-ms", "200",
            "--target-bp", "18", "--stop-bp", "15", "--stop-sigma", "1.2", "--max-hold", "30m",
            "--hedge", "--min-residual-bp", "10", "--target-net-bp", "25",
            "--basis-stop-bp", "15", "--spot-exit-wait", "30s",

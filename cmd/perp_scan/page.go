@@ -57,11 +57,10 @@ input,select{background:var(--p);border:1px solid var(--l);color:var(--t);border
 <div class="wrap"><table><thead><tr><th class="no">Thời gian</th><th class="no">Coin</th><th class="no">z</th><th class="no">Disloc</th><th class="no">Giá khớp</th><th class="no">Lat</th><th class="no">TTF</th><th class="no">Hold</th><th class="no">Net bp</th><th class="no">Net $</th><th class="no">Hedged bp</th><th class="no">MO@10s</th><th class="no">MO@60s</th><th class="no">Fee</th><th class="no">Exit</th></tr></thead><tbody id="fills"><tr><td colspan="15" class="d" style="text-align:center">chưa có fill</td></tr></tbody></table></div>
 <div class="pg" id="pgf"></div>
 
-<h2>Vị thế đang mở</h2>
-<div class="wrap"><table><thead><tr><th class="no">Coin</th><th class="no">Giá vào</th><th class="no">Disloc lúc vào</th><th class="no">Disloc hiện tại</th><th class="no">Đã giữ</th><th class="no">Order ID</th></tr></thead><tbody id="pos"><tr><td colspan="6" class="d" style="text-align:center">không có vị thế</td></tr></tbody></table></div>
 
-<h2>Sàn đang giữ (đọc trực tiếp từ API)</h2>
-<div class="d" style="font-size:12px;margin:-2px 0 6px">Nguồn: Binance <code>positionRisk</code> mỗi 5 s, MEXC <code>/account</code> mỗi 60 s. Đây là số liệu đúng — nếu lệch với bảng "Vị thế đang mở" bên trên thì bảng trên sai.</div>
+
+<h2>Vị thế đang mở (đọc trực tiếp từ sàn)</h2>
+<div class="d" style="font-size:12px;margin:-2px 0 6px">Nguồn duy nhất: Binance <code>positionRisk</code> mỗi 5 s và MEXC <code>/account</code> mỗi 20 s. Không có bảng thứ hai để đối chiếu — cái gì sàn giữ thì hiện ở đây.</div>
 <div class="alert" id="mismatch"></div>
 <div class="wrap"><table><thead><tr><th class="no">Sàn</th><th class="no">Coin</th><th class="no">Khối lượng</th><th class="no">Giá vào</th><th class="no">uPnL</th></tr></thead><tbody id="exch"><tr><td colspan="5" class="d" style="text-align:center">đang tải</td></tr></tbody></table></div>
 
@@ -169,7 +168,6 @@ async function tick(){
    '<span class="pill '+((!bad(pAge))?'ok':'bad')+'">Binance perp WS: '+(bad(pAge)?'mất dữ liệu':'ok')+' · age '+age(pAge)+'</span>'+
    '<span class="pill '+(mOk?'ok':'bad')+'">MEXC REST: '+(mOk?'ok '+fmt(mh.latency_ms,0)+'ms':(mh.http?('http '+mh.http):'lỗi'))+'</span>'+
    '<span class="d">'+fmt(f.sync_per_s,0)+' msg/s · updates spot='+(f.spot_updates||0)+' perp='+(f.perp_updates||0)+'</span>';
-  $('pos').innerHTML=(d.positions||[]).map(p=>'<tr><td>'+p.symbol+'</td><td>'+p.entry_px+'</td><td>'+fmt(p.entry_disloc_bp)+'</td><td class="'+((p.now_disloc_bp)<=(p.entry_disloc_bp*0.3)?'ok':'w')+'">'+fmt(p.now_disloc_bp)+'</td><td>'+ttf(Date.now()-p.entry_ms)+'</td><td class="d">'+p.order_id+'</td></tr>').join('')||'<tr><td colspan="6" class="d" style="text-align:center">không có vị thế</td></tr>';
   if(w.n>0){
    $('wf').innerHTML=[
     ['Basis hội tụ (gộp)',w.basis_capture_bp,'ok','disloc vào − disloc ra'],
@@ -184,19 +182,6 @@ async function tick(){
   const sp=d.spot_hold||{};
   Object.keys(sp).forEach(a=>rowsE.push(['mexc spot',a,a,'','']));
   $('exch').innerHTML=rowsE.length?rowsE.map(r=>'<tr><td class="d">'+r[0]+'</td><td>'+r[1]+'</td><td>'+r[2]+'</td><td class="d">'+(r[3]||'—')+'</td><td class="'+(parseFloat(r[4])>=0?'ok':'bad')+'">'+(r[4]?fmt(r[4],4):'—')+'</td></tr>').join(''):'<tr><td colspan="5" class="d" style="text-align:center">sàn đang phẳng</td></tr>';
-  const intSet=new Set((d.positions||[]).map(p=>p.symbol));
-  const exSet=new Set((ex.positions||[]).map(p=>p.symbol));
-  const onlyInt=[...intSet].filter(x=>!exSet.has(x));
-  const onlyEx=[...exSet].filter(x=>!intSet.has(x));
-  if(onlyInt.length||onlyEx.length){
-    $('mismatch').style.display='block';$('mismatch').className='alert warn';
-    $('mismatch').textContent='LỆCH: web nghĩ đang mở ['+onlyInt.join(', ')+'] nhưng sàn không có; sàn có ['+onlyEx.join(', ')+'] mà web không biết.';
-  }else{$('mismatch').style.display='none'}
-  const at=d.attempts_recent||[];
-  $('atts').innerHTML=at.map(a=>{
-    const cls=a.result==='filled'?'ok':(a.result==='reject'?'bad':'w');
-    return '<tr><td class="d">'+new Date(a.t_ms).toLocaleTimeString('vi-VN')+'</td><td>'+a.coin+'</td><td>'+fmt(a.disloc_bp,1)+'</td><td class="d">'+(a.mode||'—')+'</td><td class="'+cls+'">'+a.result+'</td><td class="d">'+(a.leg_first||'—')+(a.taker_legs?' · taker'+a.taker_legs:'')+'</td><td class="d" style="text-align:left">'+(a.reason||'—')+'</td></tr>'
-  }).join('')||'<tr><td colspan="7" class="d" style="text-align:center">chưa có attempt</td></tr>';
   renderFills(LAST.fills);
   renderSyms(g);
  }catch(e){$('err').textContent='Lỗi dashboard: '+e}

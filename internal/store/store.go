@@ -18,29 +18,29 @@ type Store struct {
 
 // Attempt is one order that was sent (or skipped) for one coin.
 type Attempt struct {
-	RunID     string
-	Coin      string
-	TMS       int64
-	Z         float64
-	DislocBP  float64
-	LatencyMS int64
-	Result    string // filled | miss | reject | unwind
-	OrderID   int64
-	Reason    string
+	RunID     string  `json:"run_id"`
+	Coin      string  `json:"coin"`
+	TMS       int64   `json:"t_ms"`
+	Z         float64 `json:"z"`
+	DislocBP  float64 `json:"disloc_bp"`
+	LatencyMS int64   `json:"latency_ms"`
+	Result    string  `json:"result"` // filled | miss | reject | unwind
+	OrderID   int64   `json:"order_id"`
+	Reason    string  `json:"reason"`
 
 	// Diagnostics for the entry ladder: what price we saw, what we sent, and
 	// which leg filled first. Without these the dashboard can only say "miss",
 	// which is how 11 attempts were spent without knowing why nothing filled.
-	Mode      string
-	PxTouch   string
-	PxUsed    string
-	SpotTouch string
-	SpotUsed  string
-	Improved  bool
-	Fallback  bool
-	LegFirst  string
-	LegGapMS  int64
-	TakerLegs int
+	Mode      string `json:"mode"`
+	PxTouch   string `json:"px_touch"`
+	PxUsed    string `json:"px_used"`
+	SpotTouch string `json:"spot_touch"`
+	SpotUsed  string `json:"spot_used"`
+	Improved  bool   `json:"improved"`
+	Fallback  bool   `json:"fallback"`
+	LegFirst  string `json:"leg_first"`
+	LegGapMS  int64  `json:"leg_gap_ms"`
+	TakerLegs int    `json:"taker_legs"`
 }
 
 // Position is one round trip. In Phase 2 it holds four legs: perp sell,
@@ -408,6 +408,14 @@ func scanPosition(rows *sql.Rows) (Position, error) {
 	p.SpotEntryMaker = spotMaker == 1
 	p.Hedged = hedged == 1
 	return p, err
+}
+
+// CloseMissing marks a position closed because the venue does not hold it.
+func (s *Store) CloseMissing(probeID, reason string) error {
+	_, err := s.db.Exec(
+		`UPDATE positions SET status='closed', t_close_ms=?, exit_reason=? WHERE probe_id=? AND status='open'`,
+		time.Now().UnixMilli(), reason, probeID)
+	return err
 }
 
 // NoteCloseFailed keeps a position open but records that an exit failed, so the

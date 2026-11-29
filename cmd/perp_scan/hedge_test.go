@@ -143,3 +143,27 @@ func TestPickMode(t *testing.T) {
 		t.Fatal("d=20 phai bi tu choi")
 	}
 }
+
+func TestPairQtyIsAlwaysOneToOne(t *testing.T) {
+	cases := []struct {
+		name                             string
+		size, px, step, lot, minNotional string
+		want                             string
+	}{
+		{"lot 1 (INJ)", "10", "5", "0.1", "1", "5", "2"},
+		{"lot nho", "10", "5", "0.1", "0.001", "5", "2"},
+		{"minNotional day len", "3", "100", "0.001", "0.001", "5", "0.05"},
+	}
+	for _, c := range cases {
+		perp, spot, ok := pairQty(dec(c.size), dec(c.px), dec(c.step), dec(c.lot), dec(c.minNotional))
+		if !ok {
+			t.Fatalf("%s: khong tao duoc qty", c.name)
+		}
+		if !perp.Equal(spot) {
+			t.Fatalf("%s: perp %s != spot %s", c.name, perp, spot)
+		}
+		if !perp.Equal(dec(c.want)) {
+			t.Errorf("%s: nhan %s, can %s", c.name, perp, c.want)
+		}
+	}
+}
