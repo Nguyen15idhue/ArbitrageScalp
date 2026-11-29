@@ -597,6 +597,7 @@ func enterDualMaker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clie
 		return nil, false
 	}
 
+	st.skip(sym, "")
 	st.attempt(sym)
 	ent := &pairEntry{perpPx: perpPx, spotPx: spotPx, basisEntry: signal.BasisBP(spot, perp), mode: "dual-maker"}
 	// Diagnostics: record the touch, the price actually sent, whether the
@@ -1778,8 +1779,9 @@ func pairQty(size, refPx, perpStep, spotLot, minNotional decimal.Decimal) (perp,
 	if q.IsZero() {
 		q = unit
 	}
-	if q.Mul(refPx).LessThan(minNotional) {
-		q = ceilStep(minNotional.Div(refPx), unit)
+	cushion := minNotional.Mul(decimal.NewFromFloat(1.05))
+	if q.Mul(refPx).LessThan(cushion) {
+		q = ceilStep(cushion.Div(refPx), unit)
 	}
 	dev := q.Mul(refPx).Sub(size).Abs()
 	if dev.GreaterThan(size.Mul(decimal.NewFromFloat(0.10))) {

@@ -281,7 +281,6 @@ func (s *stats) quote(sym string, z float64, spot, perp live.Quote, dislocBP flo
 	st.v.BasisBP = basis
 	st.v.DislocBP = dislocBP
 	st.v.LastError = ""
-	st.v.Skip = ""
 	st.mu.Unlock()
 }
 
