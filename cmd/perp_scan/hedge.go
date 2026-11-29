@@ -434,31 +434,58 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 				}
 			}
 		} else {
-			_, _ = btc.CancelOrder(ctx, sym, pOrd.OrderID)
-			if p2, _, e := sig.Snapshot(time.Now().UnixMilli()); e == nil && !p2.Ask.IsZero() {
-				px := floorToTick(p2.Ask, tick)
-				o2, e2 := btc.PlaceOrder(ctx, binance.OrderRequest{
-					Symbol: sym, Side: "SELL", Type: "LIMIT", TimeInForce: "GTX",
-					Quantity: format(perpQty, si.QuantityPrecision), Price: format(px, priceDec(si)),
-					NewClientOrderID: fmt.Sprintf("er-%s-%d", sym, time.Now().UnixMilli()),
-				})
-				if e2 == nil {
-					f := waitFill(ctx, btc, sym, o2.OrderID, g.RequoteWait)
-					if f != nil && f.Executed().IsPositive() {
-						pFill = f.Executed()
-						if v, _ := decimal.NewFromString(f.AvgPrice); !v.IsZero() {
-							pPx = v
+			co, cerr := btc.CancelOrder(ctx, sym, pOrd.OrderID)
+			if cerr == nil && co != nil && co.Executed().IsPositive() {
+				// Cancel raced a fill: the pair is complete after all.
+				pFill = co.Executed()
+				if v, _ := decimal.NewFromString(co.AvgPrice); !v.IsZero() {
+					pPx = v
+				}
+				tP = time.Now().UnixMilli()
+			}
+			if !pFill.IsPositive() {
+				if p2, _, e := sig.Snapshot(time.Now().UnixMilli()); e == nil && !p2.Ask.IsZero() {
+					px := floorToTick(p2.Ask, tick)
+					o2, e2 := btc.PlaceOrder(ctx, binance.OrderRequest{
+						Symbol: sym, Side: "SELL", Type: "LIMIT", TimeInForce: "GTX",
+						Quantity: format(perpQty, si.QuantityPrecision), Price: format(px, priceDec(si)),
+						NewClientOrderID: fmt.Sprintf("er-%s-%d", sym, time.Now().UnixMilli()),
+					})
+					if e2 == nil {
+						f := waitFill(ctx, btc, sym, o2.OrderID, g.RequoteWait)
+						if f != nil && f.Executed().IsPositive() {
+							pFill = f.Executed()
+							if v, _ := decimal.NewFromString(f.AvgPrice); !v.IsZero() {
+								pPx = v
+							}
+							tP = time.Now().UnixMilli()
+							ent.perpID = o2.OrderID
+						} else {
+							_, _ = btc.CancelOrder(ctx, sym, o2.OrderID)
 						}
-						tP = time.Now().UnixMilli()
-						ent.perpID = o2.OrderID
-					} else {
-						_, _ = btc.CancelOrder(ctx, sym, o2.OrderID)
 					}
 				}
 			}
 		}
 	}
 
+	// Cancel whatever is still open and read the truth back from the venue. A
+	// cancel can race a fill, and reporting "miss" on a real fill is how a
+	// naked leg appears.
+	if !pFill.IsPositive() {
+		if co, cerr := btc.CancelOrder(ctx, sym, pOrd.OrderID); cerr == nil && co != nil && co.Executed().IsPositive() {
+			pFill = co.Executed()
+			if v, _ := decimal.NewFromString(co.AvgPrice); !v.IsZero() {
+				pPx = v
+			}
+			tP = time.Now().UnixMilli()
+		}
+	}
+	if !sFill.IsPositive() {
+		if f, px := cancelSpot(ctx, mc, sym, sOrd.OrderID); f.IsPositive() {
+			sFill, sPx, tS = f, px, time.Now().UnixMilli()
+		}
+	}
 	if pFill.IsPositive() && sFill.IsPositive() {
 		return finishEntry(ctx, btc, mc, st, ent, sm, sym, spot, perp, g, si, pFill, sFill, pPx, sPx, tP, tS)
 	}
@@ -532,9 +559,7 @@ func enterPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, s
 			return nil, false
 		}
 	default:
-		// Nothing filled at all.
-		_, _ = cancelSpot(ctx, mc, sym, sOrd.OrderID)
-		_, _ = btc.CancelOrder(ctx, sym, pOrd.OrderID)
+		// Both orders were cancelled above and neither filled.
 		st.logAttempt(store.Attempt{RunID: runIDOf(st), Coin: sym, TMS: snapMS, Z: z,
 			DislocBP: disloc, Result: "miss", OrderID: pOrd.OrderID})
 		return nil, false
@@ -602,7 +627,9 @@ func pollPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, sy
 
 	deadline := time.Now().Add(wait)
 	for {
-		sleep(ctx, 250*time.Millisecond)
+		// 400 ms: with 8 concurrent entries this is 20 req/s per venue, inside
+		// the documented order-query limits. 250 ms would spike past them.
+		sleep(ctx, 400*time.Millisecond)
 		now := time.Now().UnixMilli()
 		if pF.IsZero() {
 			if o, err := btc.GetOrder(ctx, sym, perpID); err == nil && o != nil {
@@ -633,7 +660,7 @@ func pollPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, sy
 func waitSpotFill(ctx context.Context, mc *mexc.Client, sym, id string, wait time.Duration) (decimal.Decimal, decimal.Decimal, int64) {
 	deadline := time.Now().Add(wait)
 	for time.Now().Before(deadline) {
-		sleep(ctx, 250*time.Millisecond)
+		sleep(ctx, 400*time.Millisecond)
 		f, px, st := spotState(ctx, mc, sym, id)
 		if f.IsPositive() {
 			return f, px, time.Now().UnixMilli()

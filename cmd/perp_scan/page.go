@@ -45,6 +45,7 @@ input,select{background:var(--p);border:1px solid var(--l);color:var(--t);border
   <select id="per"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option><option value="200">200</option></select>
 </div>
 <div class="pg" id="pg1"></div>
+<div class="d" style="font-size:12px;margin:-2px 0 6px">Trạng thái = điều kiện <b>chặn đầu tiên</b> theo đúng thứ tự runner kiểm tra: Z ngoài → TRADES (lệnh khớp perp mỗi phút) → LOW BP (disloc) → SPREAD → SNR (disloc &lt; 1,5×spread) → READY.</div>
 <div class="wrap"><table><thead id="syms-h"></thead><tbody id="syms"><tr><td colspan="15" class="d" style="text-align:center">đang tải</td></tr></tbody></table></div>
 <div class="pg" id="pg2"></div>
 
@@ -74,6 +75,16 @@ function loadState(){try{const h=decodeURIComponent(location.hash.slice(1));if(!
 function saveState(){const p=new URLSearchParams();for(const k in S)p.set(k,S[k]);history.replaceState(null,'','#'+p.toString())}
 loadState();
 
+function statusOf(s,g){
+ if(s.active)return['ACTIVE','b'];
+ if((s.spot_age_ms===undefined||s.spot_age_ms<0)||(s.perp_age_ms===undefined||s.perp_age_ms<0))return['NO FEED','d'];
+ if(!(s.z>=g.min_z&&s.z<=g.max_z))return['Z ngo?i','d'];
+ if((s.trades||0)<g.min_trades_per_min)return['TRADES '+(s.trades||0),'w'];
+ if(s.disloc_bp<g.min_disloc_bp)return['LOW BP','w'];
+ if(s.spot_spread_bp>g.max_spot_spread_bp||s.perp_spread_bp>g.max_perp_spread_bp)return['SPREAD','w'];
+ if(s.disloc_bp<g.min_disloc_to_spread*s.spot_spread_bp)return['SNR','w'];
+ return['READY','ok'];
+}
 function head(){return '<tr>'+COLS.map(c=>{const o=c[0]==='symbol'||['z','spotspr','perpspr','trades','basis','disloc','zone','attempts','fills','mo10'].includes(c[0]);return '<th data-k="'+c[0]+'" class="'+(o?'':'no')+'">'+c[1]+(S.sort===c[0]?(S.dir==='asc'?' ▲':' ▼'):'')+'</th>'}).join('')+'</tr>'}
 function nav(id,d){const w=[];const add=(p,label,dis,on)=>w.push('<button data-p="'+p+'" '+(dis?'disabled':'')+' class="'+(on?'b':'')+'">'+label+'</button>');
  add(1,'«',d.page<=1);add(d.page-1,'‹',d.page<=1);w.push('<span>trang '+d.page+' / '+d.pages+' · '+d.total+' coin</span>');add(d.page+1,'›',d.page>=d.pages);add(d.pages,'»',d.page>=d.pages);

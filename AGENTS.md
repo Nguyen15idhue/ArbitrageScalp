@@ -41,6 +41,8 @@ Chỉ tin các kết quả có bằng chứng. Các số dưới đây đã ki�
 | Số dư | 92,12 USDT (chấp nhận giữ nguyên) | `/api/v3/account` |
 | Đặt/hủy lệnh thật | OK, `CANCELED`, số dư không đổi | test $5 ngày 2026-11-28 |
 | WS bookTicker pb | ~10 msg/s, ack `code:0` | `wss://wbs-api.mexc.com/ws` |
+| **Binance futures `@aggTrade`** | **Không gửi dữ liệu** — connection im lặng; `@trade` thì có | đo 2026-11-29, 5 s/stream |
+| **Top-of-book L1 không phải thanh khoản** | BULLA: L1 $14/$25 nhưng $200 chỉ trượt 0,2 bp, $500 trượt 9–15 bp | depth 10 mức, 2026-11-29 |
 | Binance perp bookTicker gap | median 1–13 ms, p95 0,1–1,4 s, max 4,1 s (10 coin, 60 s) | đo 2026-11-28 — feed chỉ gửi khi giá đổi |
 | Basis 1m sigma (24h, 39 coin) | 0,8–31,4 bp; chỉ 9 coin từng chạm disloc 30 bp | replay gate 2 ngày, 2026-11-28 |
 | PnL perp-only vs hedged | DYM: perp −16,6 bp nhưng basis hội tụ +68 bp | 2026-11-28 — không được dùng net_bp của probe làm PnL chiến lược |

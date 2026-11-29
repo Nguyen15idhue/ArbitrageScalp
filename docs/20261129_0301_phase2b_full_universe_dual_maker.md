@@ -489,3 +489,48 @@ khởi động và phát hiện **spot mồ côi** trên MEXC (2 lần liên ti�
 `decideFallback` 7 nhánh, `topUSDT`. `go test ./...` pass; `-race` chạy trên VPS
 (máy Windows không có gcc).
 
+### 2026-11-29 — B8 deploy
+
+Kết quả sau deploy (VPS Tokyo, Debian 12, 1 vCPU):
+
+| Hạng mục | Số đo |
+|---|---|
+| Coin nạp | 444, có đủ 2 feed: 438–444 |
+| Tin nhắn WS | ~8.500–10.000 msg/s |
+| CPU perpscan | 29–35 % (1 vCPU) |
+| RAM | 27–39 MB (máy còn 640 MB trống) |
+| MEXC REST | ok · 200 · 18–22 ms |
+| Feed age | spot 1–2 ms, perp 1–2 ms |
+
+**Sự cố 1 — `@aggTrade` rỗng.** Ngay sau deploy, `trades/min = 0` cho **toàn bộ**
+444 coin, nên gate `trades ≥ 60` chặn mọi lệnh. Đo trực tiếp:
+
+```
+wss://fstream.binance.com/stream?streams=btcusdt@aggTrade   -> không nhận được gì (5 s)
+wss://fstream.binance.com/stream?streams=btcusdt@trade      -> nhận ngay
+wss://fstream.binance.com/stream?streams=btcusdt@bookTicker/btcusdt@aggTrade
+                                                            -> chỉ thấy bookTicker
+```
+
+⇒ Binance USDⓈ-M **không gửi** stream `@aggTrade` (dù tài liệu có ghi). Đổi sang
+`@trade`: 440/444 coin có trades, `sync_per_s` ~9.000.
+
+**Sự cố 2 — nhãn trạng thái gây hiểu sai.** Bảng cũ chỉ có 4 nhãn
+(`WAIT / Z·LOWbp / READY / ACTIVE`) và gộp mọi lý do vào `Z·LOWbp`, nên
+XVSUSDT (z 2,49 · disloc 84,5 bp) hiện "Z·LOWbp" trong khi lý do thật là
+**trades = 0**. Nay nhãn là **điều kiện chặn đầu tiên** theo đúng thứ tự runner:
+
+```
+ACTIVE → NO FEED → Z ngoài → TRADES n → LOW BP → SPREAD → SNR → READY
+```
+
+**Sự cố 3 — mã hoá tiếng Việt.** Một dòng chú thích thêm bằng script PowerShell
+bị lưu sai bảng mã (`Tr?ng th?i…`). Đã sửa; quét lại toàn repo (`.go`, `.py`,
+`.sh`, `.md`) không còn chuỗi lỗi.
+
+**Quan sát cần theo dõi:** tại 03:40 UTC, `z` lớn nhất trong 444 coin chỉ 1,93 →
+**0 coin** trong khoảng `2 ≤ z ≤ 6`. Replay 24h dự phóng 7.858 phút-coin/ngày
+(tương đương ~5,4 coin đồng thời), nhưng phân bố co cụm: phần lớn cơ hội đến
+từ vài đợt dislocation, giữa các đợt thì im. Cần ≥ 1 giờ quan sát để xác nhận.
+
+

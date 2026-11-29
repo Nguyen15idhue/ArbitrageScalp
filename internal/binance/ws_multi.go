@@ -67,7 +67,11 @@ func RunPerpWSMulti(ctx context.Context, baseURL string, symbols []string, onBoo
 func combinedURL(baseURL string, symbols []string) string {
 	var streams []string
 	for _, s := range symbols {
-		streams = append(streams, strings.ToLower(s)+"@bookTicker", strings.ToLower(s)+"@aggTrade")
+		// @aggTrade is documented but returns nothing on fstream: measured
+		// 2026-11-29, a connection subscribed only to <sym>@aggTrade stays silent
+		// for minutes while <sym>@trade streams every print. The trade stream is
+		// what feeds the trades-per-minute liquidity gate.
+		streams = append(streams, strings.ToLower(s)+"@bookTicker", strings.ToLower(s)+"@trade")
 	}
 	return strings.TrimRight(baseURL, "/") + "/stream?streams=" + strings.Join(streams, "/")
 }
@@ -144,7 +148,7 @@ func runPerpMultiOnce(ctx context.Context, url string, onBook func(string, PerpT
 			name, _, _ := strings.Cut(env.Stream, "@")
 			sym = strings.ToUpper(name)
 		}
-		if strings.HasSuffix(env.Stream, "@aggTrade") {
+		if strings.Contains(env.Stream, "@trade") || strings.HasSuffix(env.Stream, "@aggTrade") {
 			if onTrade != nil && sym != "" {
 				onTrade(sym, env.Data.EventTime)
 			}

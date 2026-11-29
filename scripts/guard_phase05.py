@@ -259,6 +259,9 @@ def restart() -> None:
 
 def close_all(reason: str) -> None:
     log(f"STOP/FLATTEN: {reason}")
+    # ??c s? d? spot TR??C khi d?ng runner: gi? l?y t? dashboard, m? dashboard
+    # s? t?t ngay d??i ??y.
+    holdings = spot_holdings()
     STOP_FILE.write_text(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {reason}\n",
                          encoding="utf-8")
     subprocess.run(["pkill", "-INT", "-x", "perpscan"], capture_output=True)
