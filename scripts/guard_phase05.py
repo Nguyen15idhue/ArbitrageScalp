@@ -403,6 +403,7 @@ def main() -> None:
     last_params_warn = 0.0
     last_spot_check = 0.0
     spot_orphan_hits = 0
+    started_ms = int(time.time() * 1000) - 60_000
     hedge_base = 0
     end = time.time() + args.duration if args.duration > 0 else float("inf")
 
@@ -463,6 +464,8 @@ def main() -> None:
                 active_since.pop(sym, None)
 
         for f in (d.get("fills") or []):
+            if int(f.get("time") or 0) < started_ms:
+                continue
             key = (f.get("time"), f.get("symbol"))
             if key in seen_fills:
                 continue
