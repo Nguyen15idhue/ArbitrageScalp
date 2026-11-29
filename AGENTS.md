@@ -33,8 +33,8 @@ Chỉ tin các kết quả có bằng chứng. Các số dưới đây đã ki�
 | Hạng mục | Kết quả | Nguồn |
 |---|---|---|
 | Phí maker MEXC spot | **0%** | `exchangeInfo.symbols[].makerCommission` + `/api/v3/tradeFee` |
-| Phí taker MEXC spot | **0,05%** | cùng nguồn trên |
-| Thông báo 0,06% / 0,08% | **Không áp** cho spot account này (bảng phí API futures/trường hợp khác) | đối chiếu 2 endpoint |
+| Phí taker MEXC spot | **0,05% hoặc 0,08% tuỳ symbol** (BTC/INJ/PORTAL 5 bp; AKE/BULLA/MANTRA/FOLKS/THE 8 bp) | `/api/v3/tradeFee` từng symbol, 2026-11-29 |
+| Thông báo 0,06% / 0,08% | **Có áp**: 0,08% là mức taker của một nhóm symbol (AKE, BULLA, MANTRA, FOLKS, THE); 0,05% cho nhóm còn lại | đối chiếu `exchangeInfo` + `/api/v3/tradeFee`, 2026-11-29 |
 | Quyền API key | `SPOT_ACCOUNT_READ`, `SPOT_DEAL_READ`, `SPOT_DEAL_WRITE`, `SPOT_TRANSFER_READ` — **không có `SPOT_WITHDRAW_*`** | `/api/v3/apiKeyInfo` |
 | `canWithdraw` trong `/account` | Cờ **tài khoản**, **không phải** quyền key | `/api/v3/account` |
 | IP whitelist | Đang trống → key hết hạn sau 90 ngày | `/api/v3/apiKeyInfo` |
