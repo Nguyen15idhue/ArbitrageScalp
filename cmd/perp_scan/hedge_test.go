@@ -111,3 +111,35 @@ func TestTopUSDTTakesTheThinnerSide(t *testing.T) {
 		t.Fatalf("sổ rỗng trả về %.3f, cần 0", got)
 	}
 }
+
+func TestNetEstimate(t *testing.T) {
+	cases := []struct {
+		mode      execMode
+		d, ss, ps float64
+		want      float64
+	}{
+		{modeMakerBoth, 30, 30, 2, 30 - 10 - 2 - 2 - 0 - 1.5},
+		{modeTakerBoth, 30, 30, 2, 30 - 10 - 10 - 2 - 16 - 1.5},
+		{modeTakerBoth, 60, 30, 2, 60 - 10 - 10 - 2 - 16 - 1.5},
+	}
+	for _, c := range cases {
+		if got := netEstimate(c.mode, c.d, c.ss, c.ps); got != c.want {
+			t.Errorf("%v d=%.0f: nhan %.2f, can %.2f", c.mode, c.d, got, c.want)
+		}
+	}
+}
+
+func TestPickMode(t *testing.T) {
+	g := gateCfg{MinNetTaker: 12, MinNetMaker: 5}
+	mode, _, ok := pickMode(g, 30, 30, 2)
+	if !ok || mode != modeMakerBoth {
+		t.Fatalf("d=30: nhan %v ok=%v, can maker", mode, ok)
+	}
+	mode, _, ok = pickMode(g, 60, 30, 2)
+	if !ok || mode != modeTakerBoth {
+		t.Fatalf("d=60: nhan %v ok=%v, can taker", mode, ok)
+	}
+	if _, _, ok := pickMode(g, 20, 30, 2); ok {
+		t.Fatal("d=20 phai bi tu choi")
+	}
+}

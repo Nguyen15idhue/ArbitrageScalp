@@ -60,6 +60,11 @@ input,select{background:var(--p);border:1px solid var(--l);color:var(--t);border
 <h2>Vị thế đang mở</h2>
 <div class="wrap"><table><thead><tr><th class="no">Coin</th><th class="no">Giá vào</th><th class="no">Disloc lúc vào</th><th class="no">Disloc hiện tại</th><th class="no">Đã giữ</th><th class="no">Order ID</th></tr></thead><tbody id="pos"><tr><td colspan="6" class="d" style="text-align:center">không có vị thế</td></tr></tbody></table></div>
 
+<h2>Sàn đang giữ (đọc trực tiếp từ API)</h2>
+<div class="d" style="font-size:12px;margin:-2px 0 6px">Nguồn: Binance <code>positionRisk</code> mỗi 5 s, MEXC <code>/account</code> mỗi 60 s. Đây là số liệu đúng — nếu lệch với bảng "Vị thế đang mở" bên trên thì bảng trên sai.</div>
+<div class="alert" id="mismatch"></div>
+<div class="wrap"><table><thead><tr><th class="no">Sàn</th><th class="no">Coin</th><th class="no">Khối lượng</th><th class="no">Giá vào</th><th class="no">uPnL</th></tr></thead><tbody id="exch"><tr><td colspan="5" class="d" style="text-align:center">đang tải</td></tr></tbody></table></div>
+
 <h2>Thác nước PnL (20 cặp gần nhất)</h2>
 <div class="wrap"><table><thead><tr><th class="no">Thành phần</th><th class="no">bp</th><th class="no">Giải thích</th></tr></thead><tbody id="wf"><tr><td colspan="3" class="d" style="text-align:center">chưa có cặp hedged</td></tr></tbody></table></div>
 <div class="err" id="err"></div>
@@ -87,6 +92,7 @@ function statusOf(s,g){
  if(s.disloc_bp<g.min_disloc_bp)return['LOW BP','w'];
  if(s.spot_spread_bp>g.max_spot_spread_bp||s.perp_spread_bp>g.max_perp_spread_bp)return['SPREAD','w'];
  if(s.disloc_bp<g.min_disloc_to_spread*s.spot_spread_bp)return['SNR','w'];
+ if(s.skip)return['READY?'+s.skip,'w'];
  return['READY','ok'];
 }
 function head(){return '<tr>'+COLS.map(c=>{const o=c[0]==='symbol'||['z','spotspr','perpspr','trades','basis','disloc','zone','attempts','fills','mo10'].includes(c[0]);return '<th data-k="'+c[0]+'" class="'+(o?'':'no')+'">'+c[1]+(S.sort===c[0]?(S.dir==='asc'?' ▲':' ▼'):'')+'</th>'}).join('')+'</tr>'}
@@ -169,6 +175,19 @@ async function tick(){
     ['<b>Net</b>',w.net_bp,w.net_bp>=0?'ok':'bad',fmt(w.net_usdt,4)+' USDT trên '+w.n+' cặp']
    ].map(r=>'<tr><td>'+r[0]+'</td><td class="'+r[2]+'">'+fmt(r[1])+'</td><td class="d">'+r[3]+'</td></tr>').join('');
   }else{$('wf').innerHTML='<tr><td colspan="3" class="d" style="text-align:center">chưa có cặp hedged</td></tr>';}
+  const ex=d.exchange||{};
+  const rowsE=(ex.positions||[]).map(p=>['binance perp',p.symbol,p.amt,p.entry,p.upnl]);
+  const sp=d.spot_hold||{};
+  Object.keys(sp).forEach(a=>rowsE.push(['mexc spot',a,a,'','']));
+  $('exch').innerHTML=rowsE.length?rowsE.map(r=>'<tr><td class="d">'+r[0]+'</td><td>'+r[1]+'</td><td>'+r[2]+'</td><td class="d">'+(r[3]||'—')+'</td><td class="'+(parseFloat(r[4])>=0?'ok':'bad')+'">'+(r[4]?fmt(r[4],4):'—')+'</td></tr>').join(''):'<tr><td colspan="5" class="d" style="text-align:center">sàn đang phẳng</td></tr>';
+  const intSet=new Set((d.positions||[]).map(p=>p.symbol));
+  const exSet=new Set((ex.positions||[]).map(p=>p.symbol));
+  const onlyInt=[...intSet].filter(x=>!exSet.has(x));
+  const onlyEx=[...exSet].filter(x=>!intSet.has(x));
+  if(onlyInt.length||onlyEx.length){
+    $('mismatch').style.display='block';$('mismatch').className='alert warn';
+    $('mismatch').textContent='LỆCH: web nghĩ đang mở ['+onlyInt.join(', ')+'] nhưng sàn không có; sàn có ['+onlyEx.join(', ')+'] mà web không biết.';
+  }else{$('mismatch').style.display='none'}
   renderFills(LAST.fills);
   renderSyms(g);
  }catch(e){$('err').textContent='Lỗi dashboard: '+e}

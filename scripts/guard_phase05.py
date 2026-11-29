@@ -298,10 +298,11 @@ def restart() -> None:
            "--size", SIZE, "--per-symbol", PER_SYMBOL, "--minutes", MINUTES,
            "--max-active", MAX_ACTIVE, "--cooldown", COOLDOWN,
            "--max-spot-spread-bp", "40", "--max-perp-spread-bp", "15",
-           "--min-disloc-to-spread", "1.5", "--min-trades-per-min", "60",
+           "--min-disloc-to-spread", "1.0", "--min-trades-per-min", "60",
+           "--min-net-taker", "12", "--min-net-maker", "5",
            "--min-top-mult", "1.5", "--max-entry-slip-bp", "5",
            "--entry-wait", "5s", "--requote-wait", "3s", "--leg-timeout", "8s",
-           "--eval-interval-ms", "100",
+           "--eval-interval-ms", "50",
            "--target-bp", "18", "--stop-bp", "15", "--stop-sigma", "1.2", "--max-hold", "30m",
            "--hedge", "--min-residual-bp", "10", "--target-net-bp", "25",
            "--basis-stop-bp", "15", "--spot-exit-wait", "30s",
@@ -385,6 +386,7 @@ def main() -> None:
         log("CẢNH BÁO: chưa đọc được params; sẽ thử lại")
 
     active_since: dict[str, float] = {}
+    orphan_pos_hits: dict[str, int] = {}
     open_seen = 0
     seen_fills: set[tuple] = set()
     fill_rows: list[dict] = []
@@ -446,6 +448,12 @@ def main() -> None:
                     active_since.pop(sym, None)
                     alert_write("warn", f"{sym} giu >{ACTIVE_LIMIT_S}s - da dong rieng coin nay")
             else:
+                active_since.pop(sym, None)
+        # Rebuild from the live list: a coin that disappears from the API must
+        # not linger in active_since, or a real orphan is never noticed.
+        active_now = {s.get("symbol") for s in syms_live if s.get("active")}
+        for sym in list(active_since):
+            if sym not in active_now:
                 active_since.pop(sym, None)
 
         for f in (d.get("fills") or []):
@@ -523,9 +531,14 @@ def main() -> None:
                 except Exception:  # noqa: BLE001
                     continue
                 if amt > 0 and p.get("symbol") not in active_since:
-                    flatten_symbol(p["symbol"])
-                    alert_write("warn",
-                                f"vi the mo coi {p.get('symbol')} amt={amt} - da dong rieng coin nay")
+                    orphan_pos_hits[p["symbol"]] = orphan_pos_hits.get(p["symbol"], 0) + 1
+                    if orphan_pos_hits[p["symbol"]] >= 2:
+                        flatten_symbol(p["symbol"])
+                        orphan_pos_hits.pop(p["symbol"], None)
+                        alert_write("warn",
+                                    f"vi the mo coi {p.get('symbol')} amt={amt} - da dong rieng coin nay")
+                else:
+                    orphan_pos_hits.pop(p.get("symbol"), None)
 
         if time.time() - last_log >= 120:
             log(f"ok z_in_zone={ov.get('z_in_zone')} attempts={ov.get('attempts')} "

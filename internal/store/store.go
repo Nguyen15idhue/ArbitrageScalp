@@ -376,6 +376,14 @@ func scanPosition(rows *sql.Rows) (Position, error) {
 	return p, err
 }
 
+// NoteCloseFailed keeps a position open but records that an exit failed, so the
+// dashboard and guard never believe a still-open position is flat.
+func (s *Store) NoteCloseFailed(probeID, reason string) error {
+	_, err := s.db.Exec(
+		`UPDATE positions SET status='open', exit_reason=? WHERE probe_id=?`, reason, probeID)
+	return err
+}
+
 // RecentClosed returns the latest closed round trips, newest first.
 func (s *Store) RecentClosed(limit int) ([]Position, error) {
 	if limit <= 0 {

@@ -47,6 +47,7 @@ type symStat struct {
 	Markout10    float64 `json:"markout10"`
 	Markout60    float64 `json:"markout60"`
 	Trades       int     `json:"trades"`
+	Skip         string  `json:"skip"`
 	TTFms        int64   `json:"ttf_ms"`
 	LastError    string  `json:"last_error"`
 	Active       bool    `json:"active"`
@@ -105,8 +106,28 @@ type stats struct {
 	alert  alertState
 	halted bool
 
+	// exch is what the venues actually hold, polled every few seconds. The
+	// dashboard shows this next to the internal view: if they disagree, the
+	// internal view is wrong.
+	exch BinancePositions
+	spot map[string]decimal.Decimal
+
 	// pending tracks spot longs that could not be sold on the first try.
 	pending []pendingUnwind
+}
+
+// BinancePositions is the latest positionRisk snapshot.
+type BinancePositions struct {
+	Positions []exchPos `json:"positions"`
+	TSMS      int64     `json:"ts_ms"`
+	Err       string    `json:"err,omitempty"`
+}
+
+type exchPos struct {
+	Symbol string `json:"symbol"`
+	Amt    string `json:"amt"`
+	Entry  string `json:"entry"`
+	UPnL   string `json:"upnl"`
 }
 
 // alertState is the machine-readable banner shared with the guard.
@@ -182,6 +203,11 @@ type gateCfg struct {
 	// EvalIntervalMS bounds how often one coin is evaluated. 0 keeps the old
 	// behaviour of evaluating on every book update.
 	EvalIntervalMS int
+	// Net floors per execution mode (bp). Taker is only used when the expected
+	// net survives the spread it has to cross, which is what keeps a spike
+	// trade profitable instead of just fast.
+	MinNetTaker float64
+	MinNetMaker float64
 }
 
 // symState guards one coin's dashboard fields. The worker that owns the coin is
@@ -279,7 +305,18 @@ func (s *stats) quote(sym string, z float64, spot, perp live.Quote, dislocBP flo
 	st.v.BasisBP = basis
 	st.v.DislocBP = dislocBP
 	st.v.LastError = ""
+	st.v.Skip = ""
 	st.mu.Unlock()
+}
+
+// skip records the late gate reason (top-of-book, depth, cooldown) that the
+// dashboard's five-field READY label cannot see. Empty means "runner will try".
+func (s *stats) skip(sym, why string) {
+	if st := s.syms[sym]; st != nil {
+		st.mu.Lock()
+		st.v.Skip = why
+		st.mu.Unlock()
+	}
 }
 
 // trades caches one a second, written by the coin's own worker.
@@ -407,6 +444,8 @@ func (s *stats) snapshot() map[string]any {
 	rest := s.mexcRest
 	alert := s.alert
 	halted := s.halted
+	exch := s.exch
+	spotHold := s.spot
 	s.mu.RUnlock()
 
 	var sum10, sum60, sumNet float64
@@ -442,6 +481,8 @@ func (s *stats) snapshot() map[string]any {
 		},
 		"alert":     alert,
 		"halted":    halted,
+		"exchange":  exch,
+		"spot_hold": spotHold,
 		"feed":      s.hub.Health(time.Now().UnixMilli()),
 		"mexc_rest": rest,
 		"positions": openPositions(syms),
@@ -650,7 +691,9 @@ func main() {
 	entryWait := flag.Duration("entry-wait", 5*time.Second, "giữ maker 2 chân trước khi re-quote")
 	requoteWait := flag.Duration("requote-wait", 3*time.Second, "giữ maker sau re-quote trước khi taker")
 	legTimeout := flag.Duration("leg-timeout", 8*time.Second, "trần tuyệt đối cho một chân")
-	evalMS := flag.Int("eval-interval-ms", 100, "khoảng cách tối thiểu giữa 2 lần đánh giá mỗi coin (ms)")
+	evalMS := flag.Int("eval-interval-ms", 50, "khoảng cách tối thiểu giữa 2 lần đánh giá mỗi coin (ms)")
+	minNetTaker := flag.Float64("min-net-taker", 12, "net tối thiểu (bp) để vào bằng taker 2 chân")
+	minNetMaker := flag.Float64("min-net-maker", 5, "net tối thiểu (bp) để vào bằng maker 2 chân")
 	flag.Parse()
 
 	cfg, err := config.Load(".env")
@@ -773,6 +816,8 @@ func main() {
 		RequoteWait:       *requoteWait,
 		LegTimeout:        *legTimeout,
 		EvalIntervalMS:    *evalMS,
+		MinNetTaker:       *minNetTaker,
+		MinNetMaker:       *minNetMaker,
 	}
 	st := newStats(symbols, hub, gate)
 	st.runID = run.ID
@@ -786,6 +831,7 @@ func main() {
 	sem := make(chan struct{}, *maxActive)
 	go healthLoop(ctx, mcRest, st, *healthEvery)
 	go alertLoop(ctx, filepath.Join(cfg.DataDir, "ALERT.json"), st)
+	go positionsLoop(ctx, btc, mcRest, st)
 	go unwindLoop(ctx, mcRest, st)
 
 	go serveDashboard(ctx, *listen, st)
@@ -1039,7 +1085,11 @@ func worker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, hub 
 		if g.MinTradesPerMin > 0 && tradesPerMin < g.MinTradesPerMin {
 			continue
 		}
-		if disloc < g.MinDislocBP || now.UnixMilli()-lastAttemptMS < g.Cooldown.Milliseconds() {
+		if disloc < g.MinDislocBP {
+			continue
+		}
+		if now.UnixMilli()-lastAttemptMS < g.Cooldown.Milliseconds() {
+			st.skip(sym, "cooldown "+time.Duration(g.Cooldown.Milliseconds()-(now.UnixMilli()-lastAttemptMS)).Round(time.Second).String())
 			continue
 		}
 		// Signal-to-noise: a wide spot book makes the mid — and therefore the
@@ -1050,6 +1100,14 @@ func worker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, hub 
 			continue
 		}
 		if g.MinDislocToSpread > 0 && disloc < g.MinDislocToSpread*spotSpread {
+			continue
+		}
+		// Net floor per mode: a spike that only pays 4 bp after the spread is
+		// not worth taking just because it is fast.
+		mode, estNet, modeOK := pickMode(g, disloc, spotSpread, perp.SpreadBP())
+		if !modeOK {
+			st.skip(sym, fmt.Sprintf("net %.1fbp dưới sàn (taker %.0f / maker %.0f)",
+				estNet, g.MinNetTaker, g.MinNetMaker))
 			continue
 		}
 		select {
@@ -1064,7 +1122,7 @@ func worker(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, hub 
 		lastAttemptMS = time.Now().UnixMilli()
 		var ok bool
 		if g.Hedge {
-			ok = runHedgedPair(ctx, btc, mc, run, st, si, sm, sig, sym, g, step, tick, minNotional, z, disloc, ticks)
+			ok = runHedgedPair(ctx, btc, mc, run, st, si, sm, sig, sym, g, mode, step, tick, minNotional, z, disloc, ticks)
 		} else {
 			ok = tryProbe(ctx, btc, run, st, si, sig, sym, g, step, tick, minNotional, z, disloc, ticks)
 		}
@@ -1467,6 +1525,53 @@ func healthLoop(ctx context.Context, mc *mexc.Client, st *stats, every time.Dura
 // alertLoop surfaces the guard's banner file on the dashboard. The guard never
 // kills the process for a recoverable problem; it writes here and the runner
 // shows it, so the web keeps working while a human looks.
+// positionsLoop polls the venues for what they really hold. This is the view
+// the dashboard must trust: an in-memory flag said "open" for 8 minutes while
+// both exchanges were flat, and the other way round.
+func positionsLoop(ctx context.Context, btc *binance.TradeClient, mc *mexc.Client, st *stats) {
+	lastSpot := int64(0)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+		bp := BinancePositions{TSMS: time.Now().UnixMilli()}
+		if ps, err := btc.PositionRisk(ctx, ""); err != nil {
+			bp.Err = err.Error()
+		} else {
+			for _, p := range ps {
+				v, _ := decimal.NewFromString(p.PositionAmt)
+				if v.IsZero() {
+					continue
+				}
+				bp.Positions = append(bp.Positions, exchPos{
+					Symbol: p.Symbol, Amt: p.PositionAmt, Entry: p.EntryPrice, UPnL: p.UnrealizedPnL,
+				})
+			}
+		}
+		st.mu.Lock()
+		st.exch = bp
+		st.mu.Unlock()
+
+		if time.Since(time.UnixMilli(lastSpot)) > 60*time.Second {
+			lastSpot = time.Now().UnixMilli()
+			if acc, err := mc.Account(ctx); err == nil {
+				hold := map[string]decimal.Decimal{}
+				for _, b := range acc.Balances {
+					v, _ := decimal.NewFromString(b.Free)
+					if v.IsPositive() && b.Asset != "USDT" {
+						hold[b.Asset] = v
+					}
+				}
+				st.mu.Lock()
+				st.spot = hold
+				st.mu.Unlock()
+			}
+		}
+	}
+}
+
 func alertLoop(ctx context.Context, path string, st *stats) {
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
@@ -1553,6 +1658,17 @@ func (s *stats) openPosition(p store.Position) {
 	}
 	if err := s.db.OpenPosition(p); err != nil {
 		fmt.Println("store open position:", err)
+	}
+}
+
+// closePositionFailed records that an exit was attempted but the perp is still
+// open, so the dashboard and the guard keep seeing the position.
+func (s *stats) closePositionFailed(p store.Position) {
+	if s.db == nil {
+		return
+	}
+	if err := s.db.NoteCloseFailed(p.ProbeID, p.ExitReason); err != nil {
+		fmt.Println("store close failed:", err)
 	}
 }
 

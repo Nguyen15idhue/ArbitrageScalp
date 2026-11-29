@@ -165,3 +165,36 @@ waterfall tách theo mode; guard thêm `fee_bp > 15` và `net_bp < −5 sau 30 c
 - Không tăng size, không tăng slot, không thêm sàn.
 - Không hạ `min_disloc` xuống dưới 30 bp khi chưa có số của bước 3.
 - Không bật M3 cho mọi tín hiệu.
+
+---
+
+## 6. Sự cố 06:20 — vị thế ma và perp mồ côi
+
+**Triệu chứng người dùng thấy:**
+
+- Web báo 4 vị thế đang mở (BTW, MANTRA, AGT, BULLA) giữ 44–474 giây, trong khi **cả Binance và MEXC đều phẳng**.
+- Ngược lại, Binance có **BULLA short 213** nhưng MEXC không có spot, và DB ghi vị thế đó đã **đóng**.
+
+**Ba lỗi độc lập:**
+
+| # | Lỗi | Hậu quả |
+|---|---|---|
+| 1 | `closePerpMaker` trả `(nil, nil)` khi lệnh GTX đóng bị từ chối (`-5022` / post-only): nhánh `perr != nil` không gán `rest` | perp **vẫn mở** nhưng caller ghi "đã đóng" |
+| 2 | Cờ `active` không được xoá khi entry **thất bại** (defer đặt ở hàm bao, chỉ chạy khi entry thành công) | vị thế ma trên web, tồn tại vĩnh viễn |
+| 3 | `active_since` của guard không bao giờ hết hạn (chỉ pop khi coin còn trong danh sách active) | guard thấy perp mồ côi nhưng coi là "đã biết" nên không dọn |
+
+Lỗi 1 nguy hiểm nhất: nó là "đóng giả" — DB nói phẳng, sàn vẫn giữ vị thế, và vì tưởng đã đóng nên không ai dọn.
+
+**Sửa:**
+
+- `closePerpMaker`: mọi nhánh không khớp đủ đều rơi xuống market, kể cả khi GTX bị từ chối.
+- Sau khi đóng: hỏi `positionRisk`; **nếu vẫn còn vị thế thì không ghi đóng**, giữ nguyên spot hedge, bắn cảnh báo, DB giữ `status='open'` (`NoteCloseFailed`).
+- `activeOff` chạy trên mọi nhánh thất bại của cả hai kiểu entry (`entered` flag + defer).
+- Guard: dựng lại `active_since` mỗi chu kỳ từ danh sách thật; vị thế lạ phải xuất hiện **2 lần liên tiếp** mới bị đóng (tránh đóng nhầm lúc entry vừa khớp).
+- **Bảng "Sàn đang giữ"** trên web: Binance `positionRisk` mỗi 5 s + MEXC `/account` mỗi 60 s, kèm cảnh báo LỆCH khi tập coin nội bộ khác tập coin trên sàn. Đây là nguồn sự thật, không phải cờ trong RAM.
+
+**Dọn hiện trường:** đóng tay BULLA short 213 (perp wallet 99,56 USDT), xoá 3 bản ghi PnL sai
+(`net_bp > 1000` do `close price = 0`).
+
+**Kiểm chứng sau deploy:** `att=2 · active=0 · exchange rỗng · web positions rỗng` — cờ và sàn khớp nhau.
+
