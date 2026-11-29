@@ -913,6 +913,22 @@ func enterTakerPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clie
 	notional := pf.Mul(perpFill)
 	maker, fee := settleFees(ctx, btc, sym, o.OrderID, perpTakerFee, notional)
 
+	// A partial spot fill would leave us slightly short: top it up once.
+	if sf.LessThan(spotQty.Mul(decimal.NewFromFloat(0.98))) {
+		missing := spotQty.Sub(sf)
+		if f2, px2, fee2, sid2, e2 := buySpot(ctx, mc, sym, missing, sm.lot, spot.Mid()); e2 == nil && f2.IsPositive() {
+			total := sf.Add(f2)
+			if total.IsPositive() && !spx.IsZero() {
+				spx = spx.Mul(sf).Add(px2.Mul(f2)).Div(total)
+			}
+			sf = total
+			sfee = sfee.Add(fee2)
+			if sid2 != "" {
+				ent.spotIDs = append(ent.spotIDs, sid2)
+			}
+		}
+	}
+
 	ent.perpQty, ent.perpPx = perpFill, pf
 	ent.spotQty, ent.spotPx = sf, spx
 	ent.perpFee, ent.perpMaker = fee, maker
@@ -1556,6 +1572,9 @@ func runHedgedPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 	pos.BasisExitBP = basisExit
 	pos.HedgedGrossBP = ent.basisEntry - basisExit
 	pos.LegRiskBP = ent.basisEntry - basisExit - (perpGross + spotGross)
+	// How far the two legs differ, in USDT. Zero means the hedge is exactly 1:1.
+	hedgeDiff := perpQty.Sub(spotQty).Abs().Mul(spotPx)
+	pos.HedgeDiffUSDT = hedgeDiff.String()
 	pos.NetBP = netBP
 	pos.NetUSDT = netUSDT.String()
 	pos.MFEBP = mfe
@@ -1575,7 +1594,8 @@ func runHedgedPair(ctx context.Context, btc *binance.TradeClient, mc *mexc.Clien
 		HoldMS: tClose - tFill, ExitReason: reason, NetBP: netBP, NetUSDT: netUSDT.String(),
 		MFEBP: mfe, MAEBP: mae, TMFEms: tMFE, TMAEms: tMAE,
 		OrderID: ent.perpID, CloseOrdID: closeID, Hedged: true,
-		SpotEntryPx: spotPx.String(), SpotExitPx: spotExitPx.String()})
+		SpotEntryPx: spotPx.String(), SpotExitPx: spotExitPx.String(),
+		Notional: notional.String(), HedgeDiff: hedgeDiff.String()})
 	return true
 }
 
@@ -1637,21 +1657,27 @@ func closePerpMaker(ctx context.Context, btc *binance.TradeClient, sym string, q
 }
 
 // pairQty sizes both legs on the coarser of the two steps, so the hedge is
-// exactly 1:1. Sizing from the perp step alone produced 1.6 INJ short against
-// 1 INJ spot whenever the MEXC lot was a whole coin: a 37 % naked leg.
+// exactly 1:1 in coins (the only way to cancel price risk: matching USDT would
+// leave a net position equal to the dislocation). It rounds to the NEAREST lot
+// rather than down, and refuses coins whose lot grid cannot get within 10 % of
+// the requested size (FOLKS has a 1-coin lot worth 25 % of a $10 order).
 func pairQty(size, refPx, perpStep, spotLot, minNotional decimal.Decimal) (perp, spot decimal.Decimal, ok bool) {
 	unit := perpStep
 	if spotLot.GreaterThan(unit) {
 		unit = spotLot
 	}
-	if unit.IsZero() || refPx.IsZero() {
+	if unit.IsZero() || refPx.IsZero() || size.IsZero() {
 		return decimal.Zero, decimal.Zero, false
 	}
-	q := floorStep(size.Div(refPx), unit)
+	q := size.Div(refPx).Div(unit).Round(0).Mul(unit)
+	if q.IsZero() {
+		q = unit
+	}
 	if q.Mul(refPx).LessThan(minNotional) {
 		q = ceilStep(minNotional.Div(refPx), unit)
 	}
-	if q.IsZero() {
+	dev := q.Mul(refPx).Sub(size).Abs()
+	if dev.GreaterThan(size.Mul(decimal.NewFromFloat(0.10))) {
 		return decimal.Zero, decimal.Zero, false
 	}
 	return q, q, true

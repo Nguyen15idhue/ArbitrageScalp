@@ -146,18 +146,23 @@ func TestPickMode(t *testing.T) {
 
 func TestPairQtyIsAlwaysOneToOne(t *testing.T) {
 	cases := []struct {
-		name                             string
-		size, px, step, lot, minNotional string
-		want                             string
+		name                        string
+		size, px, step, lot, minNot string
+		want                        string
+		ok                          bool
 	}{
-		{"lot 1 (INJ)", "10", "5", "0.1", "1", "5", "2"},
-		{"lot nho", "10", "5", "0.1", "0.001", "5", "2"},
-		{"minNotional day len", "3", "100", "0.001", "0.001", "5", "0.05"},
+		{"INJ lot 1, chia het", "10", "5", "0.1", "1", "5", "2", true},
+		{"lot nho", "10", "5", "0.1", "0.001", "5", "2", true},
+		{"FOLKS lam tron len", "10", "2.547", "0.001", "1", "5", "4", true},
+		{"minNotional qua xa", "3", "100", "0.001", "0.001", "5", "", false},
 	}
 	for _, c := range cases {
-		perp, spot, ok := pairQty(dec(c.size), dec(c.px), dec(c.step), dec(c.lot), dec(c.minNotional))
+		perp, spot, ok := pairQty(dec(c.size), dec(c.px), dec(c.step), dec(c.lot), dec(c.minNot))
+		if ok != c.ok {
+			t.Fatalf("%s: ok=%v, can %v", c.name, ok, c.ok)
+		}
 		if !ok {
-			t.Fatalf("%s: khong tao duoc qty", c.name)
+			continue
 		}
 		if !perp.Equal(spot) {
 			t.Fatalf("%s: perp %s != spot %s", c.name, perp, spot)

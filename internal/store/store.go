@@ -90,6 +90,7 @@ type Position struct {
 	LegRiskBP       float64
 	BasisEntryBP    float64
 	BasisExitBP     float64
+	HedgeDiffUSDT   string
 
 	// Phase 2B (dual maker) fields.
 	LegGapMS       int64
@@ -249,6 +250,7 @@ var migrations = []string{
 	`ALTER TABLE positions ADD COLUMN leg_gap_ms INTEGER`,
 	`ALTER TABLE positions ADD COLUMN taker_legs INTEGER DEFAULT 0`,
 	`ALTER TABLE positions ADD COLUMN spot_entry_maker INTEGER DEFAULT 1`,
+	`ALTER TABLE positions ADD COLUMN hedge_diff_usdt TEXT DEFAULT '0'`,
 	`ALTER TABLE attempts ADD COLUMN mode TEXT`,
 	`ALTER TABLE attempts ADD COLUMN px_touch TEXT`,
 	`ALTER TABLE attempts ADD COLUMN px_used TEXT`,
@@ -366,13 +368,13 @@ func (s *Store) ClosePosition(p Position) error {
 		   markout_10_bp=?, markout_60_bp=?, ttf_ms=?, hold_ms=?, exit_reason=?,
 		   mfe_bp=?, mae_bp=?, t_mfe_ms=?, t_mae_ms=?, stop_bp_used=?,
 		   spot_exit_px=?, fee_spot_exit=?, spot_slip_exit_bp=?, leg_risk_bp=?,
-		   basis_exit_bp=?, hedged_gross_bp=?
+		   basis_exit_bp=?, hedged_gross_bp=?, hedge_diff_usdt=?
 		 WHERE probe_id=?`,
 		p.TCloseMS, p.PClose, p.CloseOrder, p.FeeEntry, p.FeeExit, p.NetBP, p.NetUSDT,
 		p.Markout10, p.Markout60, p.TTFms, p.HoldMS, p.ExitReason,
 		p.MFEBP, p.MAEBP, p.TMFEms, p.TMAEms, p.StopBPUsed,
 		p.SpotExitPx, p.FeeSpotExit, p.SpotSlipExitBP, p.LegRiskBP,
-		p.BasisExitBP, p.HedgedGrossBP, p.ProbeID)
+		p.BasisExitBP, p.HedgedGrossBP, p.HedgeDiffUSDT, p.ProbeID)
 	return err
 }
 
@@ -387,7 +389,7 @@ const closedCols = `probe_id, run_id, coin, t_open_ms, p_open, qty, notional_usd
 	COALESCE(hedged,0), COALESCE(spot_entry_px,''), COALESCE(spot_exit_px,''), COALESCE(spot_qty,''),
 	COALESCE(fee_spot_entry,'0'), COALESCE(fee_spot_exit,'0'),
 	COALESCE(spot_slip_entry_bp,0), COALESCE(spot_slip_exit_bp,0), COALESCE(leg_risk_bp,0),
-	COALESCE(basis_entry_bp,0), COALESCE(basis_exit_bp,0),
+	COALESCE(basis_entry_bp,0), COALESCE(basis_exit_bp,0), COALESCE(hedge_diff_usdt,'0'),
 	COALESCE(leg_gap_ms,0), COALESCE(taker_legs,0), COALESCE(spot_entry_maker,1)`
 
 func scanPosition(rows *sql.Rows) (Position, error) {
@@ -402,7 +404,7 @@ func scanPosition(rows *sql.Rows) (Position, error) {
 		&hedged, &p.SpotEntryPx, &p.SpotExitPx, &p.SpotQty,
 		&p.FeeSpotEntry, &p.FeeSpotExit,
 		&p.SpotSlipEntryBP, &p.SpotSlipExitBP, &p.LegRiskBP,
-		&p.BasisEntryBP, &p.BasisExitBP,
+		&p.BasisEntryBP, &p.BasisExitBP, &p.HedgeDiffUSDT,
 		&p.LegGapMS, &p.TakerLegs, &spotMaker)
 	p.Maker = maker == 1
 	p.SpotEntryMaker = spotMaker == 1

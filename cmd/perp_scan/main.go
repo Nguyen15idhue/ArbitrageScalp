@@ -84,6 +84,8 @@ type fillRow struct {
 	CloseOrdID    int64   `json:"close_order_id"`
 	Hedged        bool    `json:"hedged"`
 	SpotEntryPx   string  `json:"spot_entry_px"`
+	Notional      string  `json:"notional_usdt"`
+	HedgeDiff     string  `json:"hedge_diff_usdt"`
 	SpotExitPx    string  `json:"spot_exit_px"`
 }
 
@@ -1773,6 +1775,7 @@ func (s *stats) seedFromStore(limit int) {
 			Fee: feeEntry.Add(feeExit).String(), Maker: p.Maker,
 			LatencyMS: p.LatencyMS, HoldMS: p.HoldMS, ExitReason: p.ExitReason,
 			NetBP: p.NetBP, NetUSDT: p.NetUSDT, OrderID: p.OrderID, CloseOrdID: p.CloseOrder,
+			Notional: p.Notional, HedgeDiff: p.HedgeDiffUSDT,
 		})
 	}
 	if n, avg, sum, err := s.db.Totals(); err == nil {
